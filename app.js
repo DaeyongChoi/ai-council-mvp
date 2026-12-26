@@ -738,6 +738,7 @@
     var text = '';
     if (authState.mode === 'passcode') {
       if (passcode) { show = true; text = '🔒 접속 비밀번호로 이용 중이에요.'; }
+      else if (health.state === 'ok' && health.passcodeRequired) { show = true; text = '🔒 이 서버는 접속 비밀번호를 요구해요. 회의를 시작할 때 입력합니다.'; }
       else if (!CFG.REQUIRE_AUTH) { show = true; text = '접속 비밀번호가 아직 설정되지 않았어요.'; }
     }
     bar.hidden = !show;
@@ -832,6 +833,7 @@
       title: '접속 비밀번호',
       message: res.message || '',
       desc: '이 회의실은 접속 비밀번호로 보호되고 있어요. 비밀번호를 입력하면 저장하고 회의를 이어서 시작합니다.',
+      verify: verifyPasscodeDirect,
       onSaved: function () {
         var pr = pendingRestart;
         pendingRestart = null;
@@ -1761,7 +1763,7 @@
     }
 
     L.push('');
-    L.push(md ? '## 1라운드 · 각자 답변' : '[1라운드 · 각자 답변]');
+    L.push(md ? ('## 1라운드 · ' + (run.duoActual ? '각자 답변' : '답변')) : ('[1라운드 · ' + (run.duoActual ? '각자 답변' : '답변') + ']'));
     var anyR1 = false;
     PROVIDER_ORDER.forEach(function (p) {
       var res = run.results.r1[p];
