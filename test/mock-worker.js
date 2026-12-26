@@ -27,7 +27,7 @@
       if (scenario === 'nokey') {
         return json(200, { ok: true, models: { gemini: false, openai: false }, passcodeRequired: false, modelNames: {}, auth: { supabase: true, passcode: false, allowlist: true } });
       }
-      if (scenario === 'duo') {
+      if (scenario === 'duo' || scenario === 'error') {
         return json(200, { ok: true, models: { gemini: true, openai: true }, passcodeRequired: false, modelNames: { gemini: 'gemini-2.5-flash', openai: 'gpt-4o-mini' }, auth: { supabase: true, passcode: false, allowlist: true } });
       }
       if (scenario === 'passcode') {
