@@ -478,6 +478,7 @@
     authState.lastToken = session.access_token;
     authState.session = session;
     authState.user = mapUser(session.user);
+    // /api/me 호출 전에 모드를 먼저 supabase 로 둡니다. (아래 401 처리에서 실패 시 signed_out 으로 되돌림)
     // 진단용 기록 (토큰 값은 절대 저장하지 않음): 로그인 확인 실패 시 원인 코드만 남깁니다.
     var diag = {
       hasToken: !!(session && session.access_token),
@@ -493,8 +494,9 @@
       } catch (e) { /* 무시 */ }
     }
     try {
+      // /api/me 호출 전에 모드를 먼저 supabase 로 둡니다. (실패 시 아래에서 signed_out/denied 로 정리)
+      authState.mode = 'supabase';
       if (!API_BASE) {
-        authState.mode = 'supabase';
         enterApp();
         return;
       }
@@ -767,15 +769,26 @@
 
   async function getAuthHeaders() {
     var h = {};
-    if (authState.mode === 'supabase' && authClient) {
+    // 비밀번호 fallback 모드에서는 소셜 토큰이 남아 있어도 비밀번호만 보냅니다.
+    if (authState.mode === 'passcode') {
+      if (passcode) h['X-Council-Passcode'] = passcode;
+      return h;
+    }
+    // 방금 OAuth 콜백으로 받은 세션(authState.session)이 있으면 모드와 관계없이 항상 Bearer 를 붙입니다.
+    // (handleSession 이 /api/me 를 호출하는 시점에는 아직 모드가 supabase 로 바뀌기 전일 수 있음)
+    var token = authState.session && authState.session.access_token ? authState.session.access_token : '';
+    if (authClient && (authState.mode === 'supabase' || authState.mode === 'boot' || authState.verifying)) {
       try {
         var res = await authClient.auth.getSession();
         var s = res && res.data ? res.data.session : null;
-        if (s && s.access_token) h['Authorization'] = 'Bearer ' + s.access_token;
-      } catch (e) { /* 무시 */ }
-    } else if (passcode) {
-      h['X-Council-Passcode'] = passcode;
+        if (s && s.access_token) token = s.access_token;
+      } catch (e) { /* 위에 캐시된 토큰 사용 */ }
     }
+    if (token) {
+      h['Authorization'] = 'Bearer ' + token;
+      return h;
+    }
+    if (passcode) h['X-Council-Passcode'] = passcode;
     return h;
   }
 
