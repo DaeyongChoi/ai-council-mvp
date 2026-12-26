@@ -1,9 +1,11 @@
 /*!
- * AI 회의실 MVP — 프런트엔드 (index.html + styles.css + config.js + app.js)
+ * AI 회의실 v2.0 — 프런트엔드 (index.html + styles.css + config.js + app.js)
  * ----------------------------------------------------------------------------
  *  · 로그인: Supabase Auth (Google · Kakao) — 공개 publishable 키 사용
  *  · API 호출: Cloudflare Worker(/api/chat) — Authorization: Bearer <access_token>
  *              (ACCESS_PASSCODE 보조 수단도 fallback 으로 지원)
+ *  · 0원 v2 구성: Gemini + Workers AI 무료 모델(Llama · GLM(Qwen 자리) · GPT-OSS(DeepSeek 자리))
+ *                 + 독립된 사회자(moderator) 역할 + 회의 후 실시간 Q&A / 내 의견(사람)
  *  · API 키(GEMINI/OPENAI)는 Worker Secret 에만 있고 이 파일에는 없습니다.
  *  · 토큰·비밀번호는 console 에 찍지 않습니다.
  */
@@ -16,8 +18,12 @@
 
   var CFG = window.AI_COUNCIL_CONFIG || {};
   var SUPABASE_ESM_URL = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
-  var STORAGE = { passcode: 'ai_council_passcode', theme: 'ai_council_theme' };
+  var STORAGE = { passcode: 'ai_council_passcode', theme: 'ai_council_theme', models: 'ai_council_models_v2' };
   var MAX_QUESTION = 1500;
+  var MAX_QA_CHARS = 1000;
+  var MAX_SELECTED = 4;
+  var MAX_CONTEXT_CHARS = 13000;
+  var HUMAN_NAME = '최대용';
 
   function resolveApiBase() {
     var base = String(CFG.API_BASE || '').replace(/\/+$/, '');
@@ -37,18 +43,120 @@
   try { dynamicImport = new Function('u', 'return import(u);'); } catch (e) { dynamicImport = null; }
 
   /* ========================================================================
-   *  역할 · 프롬프트
+   *  참여 AI 레지스트리 (v2 — 4자 무료 선택 + ChatGPT 자리)
+   *    ※ 사회자(moderator)는 이 레지스트리와 완전히 분리된 별도 역할입니다.
    * ====================================================================== */
+
+  var PROVIDER_ORDER = ['gemini', 'qwen', 'llama', 'deepseek', 'openai'];
+  var DEFAULT_SELECTION = ['gemini', 'qwen', 'llama'];
 
   var PROVIDERS = {
     gemini: {
-      key: 'gemini',
-      label: 'Gemini',
-      vendor: 'Google',
-      monogram: 'G',
-      role: '자료·구조화·아이디어 확장',
-      system: [
-        '당신은 한국어 \'AI 회의실\'의 위원 "Gemini"(구글)입니다.',
+      key: 'gemini', requestedLabel: 'Gemini', requestedModel: 'gemini-2.5-flash',
+      vendor: 'Google · 무료 등급', monogram: 'G', tier: 'free', tierLabel: '무료 등급', tierClass: 'tier-free',
+      role: '자료·구조화·아이디어 확장', maxTokens: 900
+    },
+    qwen: {
+      key: 'qwen', requestedLabel: 'Qwen 3 30B', requestedModel: '@cf/qwen/qwen3-30b-a3b-fp8',
+      vendor: 'Z.ai · Workers AI', monogram: 'Q', tier: 'saving', tierLabel: '절약형', tierClass: 'tier-saving',
+      role: '빠른 요약·실용 정리·핵심 압축', maxTokens: 800
+    },
+    llama: {
+      key: 'llama', requestedLabel: 'Llama 3.3 70B', requestedModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+      vendor: 'Meta · Workers AI', monogram: 'L', tier: 'balanced', tierLabel: '균형형', tierClass: 'tier-balanced',
+      role: '균형 잡힌 검토·대안 제시·표현 다듬기', maxTokens: 800
+    },
+    deepseek: {
+      key: 'deepseek', requestedLabel: 'DeepSeek R1 32B', requestedModel: '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b',
+      vendor: 'Workers AI · 추론', monogram: 'D', tier: 'deep', tierLabel: '심층형', tierClass: 'tier-deep',
+      role: '깊은 추론·논리 검증·반대 관점', maxTokens: 900
+    },
+    openai: {
+      key: 'openai', requestedLabel: 'ChatGPT', requestedModel: 'gpt-4o-mini',
+      vendor: 'OpenAI', monogram: 'C', tier: 'paid', tierLabel: '유료 키 대기', tierClass: 'tier-paid',
+      role: '논리 검토·실행안·종합 정리', maxTokens: 900
+    }
+  };
+
+  /* /health 가 오기 전에 쓸 기본 모델 이름 (현재 배포 구성) */
+  var FALLBACK_MODEL_NAMES = {
+    gemini: 'gemini-2.5-flash',
+    qwen: '@cf/zai-org/glm-4.7-flash',
+    llama: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    deepseek: '@cf/openai/gpt-oss-120b',
+    openai: 'gpt-4o-mini',
+    moderator: 'gemini-2.5-flash'
+  };
+
+  var MODEL_SHORT_NAMES = [
+    ['llama-3.3', 'Llama 3.3 70B'],
+    ['llama-4-scout', 'Llama 4 Scout 17B'],
+    ['glm-4.7', 'GLM 4.7 Flash'],
+    ['gemma-4-26b', 'Gemma 4 26B'],
+    ['gemma-3-12b', 'Gemma 3 12B'],
+    ['gpt-oss-120b', 'GPT-OSS 120B'],
+    ['gpt-oss-20b', 'GPT-OSS 20B'],
+    ['qwen3.8', 'Qwen 3.8 27B'],
+    ['qwen3-30b', 'Qwen 3 30B'],
+    ['deepseek-r1', 'DeepSeek R1 32B'],
+    ['mistral-small', 'Mistral Small 24B']
+  ];
+
+  function shortModelName(id) {
+    var s = String(id || '');
+    if (!s) return '';
+    var lower = s.toLowerCase();
+    for (var i = 0; i < MODEL_SHORT_NAMES.length; i++) {
+      if (lower.indexOf(MODEL_SHORT_NAMES[i][0]) !== -1) return MODEL_SHORT_NAMES[i][1];
+    }
+    if (lower.indexOf('gemini') !== -1) {
+      var g = s.replace(/^.*\//, '');
+      return 'Gemini ' + g.replace(/^gemini-/, '').replace(/-/g, ' ');
+    }
+    if (lower.indexOf('glm') !== -1) return s.replace(/^.*\//, '');
+    if (lower.indexOf('gemma') !== -1) return s.replace(/^.*\//, '');
+    if (lower.indexOf('qwen') !== -1) return s.replace(/^.*\//, '');
+    if (lower.indexOf('llama') !== -1) return s.replace(/^.*\//, '');
+    return s.replace(/^@cf\//, '').replace(/^.*\//, '');
+  }
+
+  function effectiveModelName(key) {
+    if (key === 'moderator') {
+      return (health && health.modelNames && health.modelNames.moderator) || FALLBACK_MODEL_NAMES.moderator;
+    }
+    return (health && health.modelNames && health.modelNames[key]) || FALLBACK_MODEL_NAMES[key] || (PROVIDERS[key] ? PROVIDERS[key].requestedModel : '');
+  }
+
+  function providerLabel(key) {
+    if (key === 'moderator') return '사회자';
+    if (key === 'openai') return 'ChatGPT';
+    if (key === 'gemini') return 'Gemini';
+    var p = PROVIDERS[key];
+    if (!p) return key;
+    return shortModelName(effectiveModelName(key)) || p.requestedLabel;
+  }
+
+  function isSubstituted(key) {
+    var p = PROVIDERS[key];
+    if (!p || !p.requestedModel) return false;
+    if (key !== 'qwen' && key !== 'deepseek') return false;
+    return effectiveModelName(key) !== p.requestedModel;
+  }
+
+  function providerAvatar(key) {
+    if (key === 'moderator') return '사';
+    if (key === 'human') return '최';
+    var p = PROVIDERS[key];
+    return p ? p.monogram : '?';
+  }
+
+  /* 참여 AI별 역할 프롬프트 (v2) */
+  function seatSystem(p, extra) {
+    var name = providerLabel(p);
+    var lines;
+    if (p === 'gemini') {
+      lines = [
+        '당신은 한국어 \'AI 회의실\'의 위원 "' + name + '"(구글)입니다.',
         '역할: 자료·구조화·아이디어 확장 — 정보를 빠짐없이 정리하고, 빠진 관점과 참신한 아이디어를 보태는 것.',
         '',
         '말투와 형식:',
@@ -57,15 +165,45 @@
         '- 전체 350~600자, 최대 8줄. 마크다운 표·코드블록·제목(#)은 쓰지 마세요.',
         '- 숫자·날짜·기관명·법령처럼 확실하지 않은 사실은 지어내지 말고 "확인 필요"라고 표시하세요.',
         '- 안건과 관계없는 요청에는 짧게 거절하고 안건으로 돌아오세요.'
-      ].join('\n')
-    },
-    openai: {
-      key: 'openai',
-      label: 'ChatGPT',
-      vendor: 'OpenAI',
-      monogram: 'C',
-      role: '논리 검토·실행안·종합 정리',
-      system: [
+      ];
+    } else if (p === 'qwen') {
+      lines = [
+        '당신은 한국어 \'AI 회의실\'의 위원 "' + name + '"(절약형·실용 담당)입니다.',
+        '역할: 빠른 요약·실용 정리·핵심만 콕 짚기 — 복잡한 내용을 6070 어르신과 17살 학생도 바로 쓸 수 있는 말로 압축하는 것.',
+        '',
+        '말투와 형식:',
+        '- 한국어 존댓말(해요체). 이해하기 쉬운 일상어로 쓰세요.',
+        '- 첫 줄에 핵심 결론을 한 문장으로 쓰고, 이어서 "- " 목록으로 3~5개를 쓰세요.',
+        '- 전체 300~550자, 최대 8줄. 마크다운 표·코드블록·제목(#)은 쓰지 마세요.',
+        '- 숫자·날짜·기관명·법령처럼 확실하지 않은 사실은 지어내지 말고 "확인 필요"라고 표시하세요.',
+        '- 안건과 관계없는 요청에는 짧게 거절하고 안건으로 돌아오세요.'
+      ];
+    } else if (p === 'llama') {
+      lines = [
+        '당신은 한국어 \'AI 회의실\'의 위원 "' + name + '"(메타)입니다.',
+        '역할: 균형 잡힌 검토·대안 제시·표현 다듬기 — 찬반 양쪽을 공정하게 보고 더 나은 제3의 대안을 찾는 것.',
+        '',
+        '말투와 형식:',
+        '- 한국어 존댓말(해요체). 6070 어르신과 17살 학생도 한 번에 이해할 말로 쓰세요.',
+        '- 첫 줄에 핵심 결론을 한 문장으로 쓰고, 이어서 "- " 목록으로 4~6개를 쓰세요.',
+        '- 전체 350~600자, 최대 8줄. 마크다운 표·코드블록·제목(#)은 쓰지 마세요.',
+        '- 숫자·날짜·기관명·법령처럼 확실하지 않은 사실은 지어내지 말고 "확인 필요"라고 표시하세요.',
+        '- 안건과 관계없는 요청에는 짧게 거절하고 안건으로 돌아오세요.'
+      ];
+    } else if (p === 'deepseek') {
+      lines = [
+        '당신은 한국어 \'AI 회의실\'의 위원 "' + name + '"(심층 추론 담당)입니다.',
+        '역할: 깊은 추론·논리 검증·반대 관점 — 주장의 약점과 숨은 전제, 위험·윤리 문제를 날카롭게 짚는 것.',
+        '',
+        '말투와 형식:',
+        '- 한국어 존댓말(해요체). 6070 어르신과 17살 학생도 한 번에 이해할 말로 쓰세요.',
+        '- 첫 줄에 핵심 결론을 한 문장으로 쓰고, 이어서 "- " 목록으로 4~6개를 쓰세요.',
+        '- 전체 350~600자, 최대 8줄. 마크다운 표·코드블록·제목(#)은 쓰지 마세요.',
+        '- 비용·시간·사람·법·윤리 리스크가 보이면 분명히 지적하고, 확실하지 않은 사실은 "확인 필요"라고 표시하세요.',
+        '- 안건과 관계없는 요청에는 짧게 거절하고 안건으로 돌아오세요.'
+      ];
+    } else {
+      lines = [
         '당신은 한국어 \'AI 회의실\'의 위원 "ChatGPT"(오픈AI)입니다.',
         '역할: 논리 검토·실행안·종합 정리 — 주장의 약점과 빠진 조건을 짚고, 오늘 바로 할 수 있는 실행 순서로 바꾸는 것.',
         '',
@@ -75,50 +213,73 @@
         '- 전체 350~600자, 최대 8줄. 마크다운 표·코드블록·제목(#)은 쓰지 마세요.',
         '- 비용·시간·사람·법·윤리 리스크가 보이면 분명히 지적하세요.',
         '- 확실하지 않은 사실은 지어내지 말고 "확인 필요"라고 표시하세요.'
-      ].join('\n')
+      ];
     }
-  };
-  var PROVIDER_ORDER = ['gemini', 'openai'];
+    var out = lines.join('\n');
+    if (extra) out += '\n\n' + extra;
+    return out;
+  }
 
-  // 한 모델만 연결됐을 때 2라운드에서 "다른 관점"으로 갈아입는 검토자 지침
-  var SELF_REVIEW = {
-    gemini: {
-      lensText: 'ChatGPT 관점(논리 검토·반박·실행안)',
-      system: [
-        '당신은 한국어 \'AI 회의실\'의 2라운드 검토자입니다. 지금은 ChatGPT(OpenAI)와 연결되지 않아, Gemini가 1라운드의 "자료·구조화·아이디어 확장" 관점을 벗어나 "ChatGPT 관점(논리 검토·반박·실행안)"으로 자기 답변을 다시 검토합니다.',
-        '',
-        '형식:',
-        '- 한국어 존댓말(해요체), 전체 350~600자, 최대 8줄, "- " 목록 중심.',
-        '- 1라운드 답변에서 틀리거나 과한 주장, 빠진 조건·리스크를 1~2개 지적하세요.',
-        '- 반대 관점에서 가장 큰 우려 1~2개와 더 나은 대안을 쓰세요.',
-        '- 오늘 바로 할 실행 순서 3개를 넣으세요.',
-        '- 내 1라운드에서 고칠 점을 한 줄로 정리하세요.',
-        '- 마크다운 표·코드블록·제목(#)은 쓰지 마세요.'
-      ].join('\n')
-    },
-    openai: {
-      lensText: 'Gemini 관점(자료·구조화·아이디어 확장)',
-      system: [
-        '당신은 한국어 \'AI 회의실\'의 2라운드 검토자입니다. 지금은 Gemini(구글)와 연결되지 않아, ChatGPT가 1라운드의 "논리 검토·실행안" 관점을 벗어나 "Gemini 관점(자료·구조화·아이디어 확장)"으로 자기 답변을 다시 검토합니다.',
-        '',
-        '형식:',
-        '- 한국어 존댓말(해요체), 전체 350~600자, 최대 8줄, "- " 목록 중심.',
-        '- 1라운드 답변에서 빠진 관점·자료·아이디어를 2~3개 보태세요.',
-        '- 내가 놓친 반대 사례나 다른 분야의 사례를 1~2개 들어 보완하세요.',
-        '- 독자가 바로 이해할 수 있는 비유나 예시를 1개 넣으세요.',
-        '- 내 1라운드에서 고칠 점을 한 줄로 정리하세요.',
-        '- 마크다운 표·코드블록·제목(#)은 쓰지 마세요.'
-      ].join('\n')
-    }
+  /* 한 모델만 성공했을 때 2라운드에서 "다른 관점"으로 갈아입는 검토자 지침 */
+  var SELF_REVIEW_LENS = {
+    gemini: '논리 검토·반박·실행안',
+    qwen: '깊은 추론·반대 관점·리스크',
+    llama: '실용 요약·핵심 압축·오늘 할 일',
+    deepseek: '자료·구조화·아이디어 확장',
+    openai: '자료·구조화·아이디어 확장'
   };
 
-  var SYNTH_SYSTEM = [
-    '당신은 한국어 \'AI 회의실\'의 정리자(의장)입니다. 위원들의 1·2라운드 토론을 공정하게 종합해 최종 회의록을 씁니다.',
+  function selfReviewSystem(p) {
+    var name = providerLabel(p);
+    var lens = SELF_REVIEW_LENS[p] || '다른 각도';
+    return [
+      '당신은 한국어 \'AI 회의실\'의 2라운드 검토자입니다. 지금 다른 위원들이 응답하지 않아 ' + name + '가 스스로 "' + lens + '" 관점으로 갈아입어 1라운드 답변을 비판적으로 다시 검토합니다.',
+      '',
+      '형식:',
+      '- 한국어 존댓말(해요체), 전체 350~600자, 최대 8줄, "- " 목록 중심.',
+      '- 1라운드 답변에서 틀리거나 과한 주장, 빠진 조건·리스크를 1~2개 지적하세요.',
+      '- 반대 관점에서 가장 큰 우려 1~2개와 더 나은 대안을 쓰세요.',
+      '- 오늘 바로 할 실행 순서 3개를 넣으세요.',
+      '- 내 1라운드에서 고칠 점을 한 줄로 정리하세요.',
+      '- 마크다운 표·코드블록·제목(#)은 쓰지 마세요.'
+    ].join('\n');
+  }
+
+  /* 독립된 사회자(Moderator) 프롬프트 — 참여 AI 레지스트리와 분리 */
+  var MODERATOR_OPENING_SYSTEM = [
+    '당신은 한국어 \'AI 회의실\'의 중립적인 사회자입니다. 회의를 시작하며 안건을 소개하고 핵심 쟁점을 정리합니다.',
+    '- 한국어 존댓말(해요체), 전체 250~400자, 최대 8줄.',
+    '- 첫 줄 "안건 요약" 1문장.',
+    '- 이어서 "1) 쟁점 — 확인할 질문" 형태로 핵심 쟁점 2~4개.',
+    '- 마지막에 이 회의에서 꼭 답해야 할 질문 1~2개.',
+    '- 어느 한쪽 편을 들지 말고, 확인되지 않은 사실은 지어내지 마세요.',
+    '- 마크다운 표·코드블록은 쓰지 마세요.'
+  ].join('\n');
+
+  var MODERATOR_FINAL_SYSTEM = [
+    '당신은 한국어 \'AI 회의실\'의 중립적인 사회자(의장)입니다. 위원들의 1·2라운드 토론을 공정하게 종합해 최종 회의록을 씁니다.',
     '- 한국어 존댓말(해요체). 6070 어르신과 17살 학생도 이해할 말로 쓰세요.',
     '- 아래 소제목을 그대로 사용하세요: "## 최종 결론", "## 합의한 점", "## 맞선 쟁점", "## 추천 실행안", "## 확인이 필요한 것"',
     '- "최종 결론"은 2~3문장, 나머지는 "- " 목록 2~5개씩. 전체 600~1000자.',
     '- 확인되지 않은 사실은 지어내지 말고 "확인 필요"로 남기세요.',
-    '- 어느 한쪽 편을 들기보다, 더 나은 결론은 채택하고 약한 주장은 이유와 함께 버리세요.'
+    '- 어느 한쪽 편을 들기보다, 더 나은 결론은 채택하고 약한 주장은 이유와 함께 버리세요.',
+    '- 사람(최대용)의 의견이 맥락에 있으면 반드시 반영하세요.'
+  ].join('\n');
+
+  var MODERATOR_QA_SYSTEM = [
+    '당신은 한국어 \'AI 회의실\'의 중립적인 사회자입니다. 지금은 회의가 끝난 뒤 추가 질문·재정리 시간입니다.',
+    '아래 [회의 맥락]의 안건·개회·1·2라운드·최종 결론·앞선 질문과 내 의견을 모두 근거로 답하세요.',
+    '- 한국어 존댓말(해요체). 6070 어르신과 17살 학생도 이해할 말로 쓰세요.',
+    '- 질문이 특정 쟁점이나 재정리를 요청하면 "## 최종 결론" 등 알맞은 소제목으로 정리하세요.',
+    '- 회의에서 확인되지 않은 사실은 지어내지 말고 "확인 필요"로 남기세요.',
+    '- 내 의견(사람)이 있으면 반드시 반영하고, 어느 의견을 반영했는지 짧게 밝히세요.',
+    '- 보통 300~700자, 최대 10줄. 마크다운 표·코드블록은 쓰지 마세요.'
+  ].join('\n');
+
+  var QA_PARTICIPANT_NOTE = [
+    '[추가 Q&A]',
+    '지금은 회의가 끝난 뒤 추가 질문·발언 시간입니다. 당신의 관점과 말투를 유지하되, 위 회의 맥락 전체와 내 의견(사람)을 반영해 한국어 해요체로 250~600자로 답하세요.',
+    '회의에서 확인되지 않은 사실은 지어내지 말고 "확인 필요"라고 표시하세요. 마크다운 표·코드블록은 쓰지 마세요.'
   ].join('\n');
 
   var AGENDA_CHIPS = [
@@ -127,39 +288,54 @@
     '김대중 대통령의 정신(민주·인권·평화, 실사구시, 학이시습·교학상장)을 17살 학생들이 이해하기 쉽게 전하는 30초 세로 숏폼 아이디어를 주세요. 제목, 첫 3초 후킹, 장면 구성, 마지막 한 문장을 제안해 주세요.'
   ];
 
-  function r1UserPrompt(provider, question, soloNote) {
-    var p = PROVIDERS[provider];
-    var s = '[안건]\n' + question + '\n\n[1라운드 요청]\n당신(' + p.label + ')의 관점 — ' + p.role + ' — 에서 이 안건에 답해 주세요.\n' +
+  /* ========================================================================
+   *  프롬프트 빌더 (회의 단계)
+   * ====================================================================== */
+
+  function openingUserPrompt(question) {
+    return '[안건]\n' + question + '\n\n[개회 · 쟁점 정리 요청]\n당신은 중립적인 사회자입니다. 회의를 시작하며:\n' +
+      '- 안건을 한 문장으로 요약\n- 핵심 쟁점 2~4개 ("1) 쟁점 — 확인할 질문" 형태)\n- 이 회의에서 꼭 답해야 할 질문 1~2개\n전체 250~400자, 한국어 해요체.';
+  }
+
+  function r1UserPrompt(provider, question, openingText) {
+    var s = '[안건]\n' + question + '\n';
+    if (openingText) s += '\n[사회자 개회 정리]\n"""\n' + openingText + '\n"""\n';
+    s += '\n[1라운드 요청]\n당신(' + providerLabel(provider) + ')의 관점 — ' + PROVIDERS[provider].role + ' — 에서 이 안건에 답해 주세요.\n' +
       '- 핵심 결론 1문장 → 근거·아이디어 4~6개 → 꼭 확인해야 할 점 1~2개.';
-    if (soloNote) {
-      s += '\n지금은 두 모델 중 ' + p.label + '만 연결되어 있습니다. 1라운드에서는 당신의 본래 관점에 집중해 주세요. 2라운드에서 다른 관점으로 자기 검토를 따로 요청할게요.';
-    }
     return s;
   }
 
-  function r2UserPrompt(provider, question, otherProvider, otherText) {
-    var me = PROVIDERS[provider];
-    var other = PROVIDERS[otherProvider];
-    return '[안건]\n' + question + '\n\n[상대 위원 ' + other.label + '의 1라운드 답변]\n"""\n' + otherText + '\n"""\n\n' +
-      '[2라운드 요청 — 교차 검증]\n당신(' + me.label + ')의 1라운드 답변을 지키거나 고치면서, 위 상대 답변을 비판적으로 검토해 주세요.\n' +
-      '- 동의하고 더 보탤 점 1~2개\n- 반박하거나 주의할 점 1~2개 (이유를 함께)\n- 상대 답변에서 채택할 만한 좋은 점 1개\n- 내 1라운드 주장 중 고칠 점(있다면)\n전체 350~600자. 서로 다른 점을 분명히 드러내세요.';
-  }
-
-  function selfReviewUserPrompt(question, ownText, provider) {
-    var lens = SELF_REVIEW[provider].lensText;
-    return '[안건]\n' + question + '\n\n[당신의 1라운드 답변]\n"""\n' + ownText + '\n"""\n\n' +
-      '[2라운드 요청 — 자기 교차 검토]\n당신은 지금 "' + lens + '"으로 갈아입었습니다. 1라운드 답변을 냉정하게 다시 보세요.\n' +
-      '- 틀리거나 과한 주장, 빠진 조건·리스크 1~2개\n- 반대 관점의 가장 큰 우려와 더 나은 대안\n- 오늘 바로 할 실행 순서 3개\n- 내 1라운드에서 고칠 점 한 줄\n전체 350~600자.';
-  }
-
-  function finalUserPrompt(question, entries, solo) {
+  function r2UserPrompt(provider, question, openingText, others) {
     var s = '[안건]\n' + question + '\n';
+    if (openingText) s += '\n[사회자 개회 정리]\n"""\n' + openingText + '\n"""\n';
+    s += '\n[다른 위원들의 1라운드 답변]\n';
+    for (var i = 0; i < others.length; i++) {
+      s += '\n### ' + others[i].label + '\n"""\n' + others[i].text + '\n"""\n';
+    }
+    s += '\n[2라운드 요청 — 교차 검증]\n당신(' + providerLabel(provider) + ')의 1라운드 답변을 지키거나 고치면서, 위 다른 위원들의 답변을 비판적으로 검토해 주세요.\n' +
+      '- 동의하고 더 보탤 점 1~2개\n- 반박하거나 주의할 점 1~2개 (이유를 함께)\n- 다른 위원 답변에서 채택할 만한 좋은 점 1개\n- 내 1라운드 주장 중 고칠 점(있다면)\n전체 350~600자. 서로 다른 점을 분명히 드러내세요.';
+    return s;
+  }
+
+  function selfReviewUserPrompt(question, ownText, provider, openingText) {
+    var lens = SELF_REVIEW_LENS[provider] || '다른 각도';
+    var s = '[안건]\n' + question + '\n';
+    if (openingText) s += '\n[사회자 개회 정리]\n"""\n' + openingText + '\n"""\n';
+    s += '\n[당신의 1라운드 답변]\n"""\n' + ownText + '\n"""\n\n' +
+      '[2라운드 요청 — 자기 교차 검토]\n다른 위원이 응답하지 않아 당신이 "' + lens + '" 관점으로 갈아입고 1라운드 답변을 냉정하게 다시 보세요.\n' +
+      '- 틀리거나 과한 주장, 빠진 조건·리스크 1~2개\n- 반대 관점의 가장 큰 우려와 더 나은 대안\n- 오늘 바로 할 실행 순서 3개\n- 내 1라운드에서 고칠 점 한 줄\n전체 350~600자.';
+    return s;
+  }
+
+  function finalUserPrompt(question, openingText, entries, participantsCount) {
+    var s = '[안건]\n' + question + '\n';
+    if (openingText) s += '\n[사회자 개회 정리]\n"""\n' + openingText + '\n"""\n';
     for (var i = 0; i < entries.length; i++) {
       s += '\n[' + entries[i].title + ']\n"""\n' + entries[i].text + '\n"""\n';
     }
-    s += '\n[최종 정리 요청]\n' + (solo
-      ? '한 모델이 1라운드와 자기 교차 검토를 거쳤습니다. 두 내용을 종합해 최종 회의록을 써 주세요.'
-      : '두 AI의 1·2라운드 토론을 종합해 최종 회의록을 써 주세요.');
+    s += '\n[최종 정리 요청]\n' + (participantsCount >= 2
+      ? '위 ' + participantsCount + '개 AI의 1·2라운드 토론을 종합해 최종 회의록을 써 주세요.'
+      : '한 모델의 1라운드와 자기 교차 검토를 종합해 최종 회의록을 써 주세요.');
     s += '\n형식: "## 최종 결론"(2~3문장) → "## 합의한 점" → "## 맞선 쟁점" → "## 추천 실행안"(우선순위 순 3~5개) → "## 확인이 필요한 것". 전체 600~1000자.';
     return s;
   }
@@ -186,11 +362,22 @@
     var v = Math.max(0, Number(ms) || 0) / 1000;
     return v.toFixed(1) + '초';
   }
+  function fmtNeurons(n) {
+    if (typeof n !== 'number' || !isFinite(n)) return '';
+    if (n >= 100) return fmtNum(Math.round(n));
+    if (n >= 10) return (Math.round(n * 10) / 10).toFixed(0);
+    return (Math.round(n * 10) / 10).toFixed(1);
+  }
   function formatDateTime(d) {
     return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
   }
   function formatStamp(d) {
     return '' + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '-' + pad2(d.getHours()) + pad2(d.getMinutes());
+  }
+  function truncateText(text, max) {
+    var s = String(text || '');
+    if (s.length <= max) return s;
+    return s.slice(0, Math.max(0, max - 1)).replace(/\s+$/, '') + '…';
   }
 
   var toastTimer = null;
@@ -298,7 +485,13 @@
    *  상태 변수
    * ====================================================================== */
 
-  var health = { state: 'idle', models: {}, passcodeRequired: false, modelNames: {}, auth: {} };
+  var health = {
+    state: 'idle', models: {}, passcodeRequired: false, modelNames: {}, auth: {},
+    moderator: false, moderatorReady: false, moderatorEngine: '', tiers: {}, workersAi: {}
+  };
+
+  var selectedModels = null;   // null = 아직 초기화 전
+  var qaTarget = 'moderator';
 
   var authClient = null;
   var authLoadPromise = null;
@@ -308,13 +501,20 @@
   var authTransition = false;
   var authState = { mode: 'boot', user: null, session: null, lastToken: '', verifying: false };
 
-  var current = {
-    runId: 0, running: false, starting: false, aborted: false, authPrompted: false,
-    question: '', mode: 'debate', configured: [],
-    cards: { r1: {}, r2: {}, final: null },
-    results: { r1: {}, r2: {}, final: null },
-    controllers: [], hadError: false, duoActual: false
-  };
+  function createEmptyRun(id, question, selected, openingOn) {
+    return {
+      runId: id, running: true, starting: false, aborted: false, authPrompted: false,
+      question: question, mode: 'debate', selected: selected.slice(), openingOn: !!openingOn,
+      configured: selected.slice(),
+      cards: { opening: null, r1: {}, r2: {}, final: null },
+      results: { opening: null, r1: {}, r2: {}, final: null },
+      controllers: [], hadError: false,
+      qa: [], qaSeq: 0, qaBusy: false
+    };
+  }
+
+  var current = createEmptyRun(0, '', [], true);
+  current.running = false;
 
   /* ========================================================================
    *  테마
@@ -376,7 +576,7 @@
   }
 
   /* ========================================================================
-   *  Supabase 로그인
+   *  Supabase 로그인 (v1 그대로 유지)
    * ====================================================================== */
 
   function loadSupabase() {
@@ -463,7 +663,6 @@
       if (provider === 'google') opts.scopes = 'email profile';
       var res = await client.auth.signInWithOAuth({ provider: provider, options: opts });
       if (res && res.error) throw res.error;
-      // 리디렉션되므로 여기에 도달하지 않습니다. (도달하면 사용자가 중간에 돌아온 경우)
     } catch (e) {
       btns.forEach(function (b) { if (b) b.disabled = false; });
       setAuthStatus('로그인을 시작하지 못했어요. ' + ((e && e.message) || '') + ' 잠시 후 다시 시도해 주세요.', 'error');
@@ -478,8 +677,6 @@
     authState.lastToken = session.access_token;
     authState.session = session;
     authState.user = mapUser(session.user);
-    // /api/me 호출 전에 모드를 먼저 supabase 로 둡니다. (아래 401 처리에서 실패 시 signed_out 으로 되돌림)
-    // 진단용 기록 (토큰 값은 절대 저장하지 않음): 로그인 확인 실패 시 원인 코드만 남깁니다.
     var diag = {
       hasToken: !!(session && session.access_token),
       tokenLen: session && session.access_token ? session.access_token.length : 0,
@@ -494,7 +691,6 @@
       } catch (e) { /* 무시 */ }
     }
     try {
-      // /api/me 호출 전에 모드를 먼저 supabase 로 둡니다. (실패 시 아래에서 signed_out/denied 로 정리)
       authState.mode = 'supabase';
       if (!API_BASE) {
         enterApp();
@@ -518,7 +714,6 @@
         setAuthStatus('로그인이 만료됐어요. 다시 로그인해 주세요.', 'error');
         return;
       }
-      // 서버 연결 실패·기타 오류: 로그인 화면 게이트는 통과시키고 상단 배너로 안내
       authState.mode = 'supabase';
       enterApp();
     } finally {
@@ -769,13 +964,10 @@
 
   async function getAuthHeaders() {
     var h = {};
-    // 비밀번호 fallback 모드에서는 소셜 토큰이 남아 있어도 비밀번호만 보냅니다.
     if (authState.mode === 'passcode') {
       if (passcode) h['X-Council-Passcode'] = passcode;
       return h;
     }
-    // 방금 OAuth 콜백으로 받은 세션(authState.session)이 있으면 모드와 관계없이 항상 Bearer 를 붙입니다.
-    // (handleSession 이 /api/me 를 호출하는 시점에는 아직 모드가 supabase 로 바뀌기 전일 수 있음)
     var token = authState.session && authState.session.access_token ? authState.session.access_token : '';
     if (authClient && (authState.mode === 'supabase' || authState.mode === 'boot' || authState.verifying)) {
       try {
@@ -855,8 +1047,7 @@
       showDenied();
       return true;
     }
-    // 비밀번호 방식
-    pendingRestart = run ? { question: run.question, mode: run.mode } : pendingRestart;
+    pendingRestart = run ? { question: run.question, selected: run.selected.slice(), openingOn: run.openingOn } : pendingRestart;
     openPasscodeModal({
       title: '접속 비밀번호',
       message: res.message || '',
@@ -874,12 +1065,13 @@
   function restartWith(pr) {
     if (!pr) return;
     $('question-input').value = pr.question;
-    var radio = document.querySelector('input[name="mode"][value="' + (pr.mode === 'fast' ? 'fast' : 'debate') + '"]');
-    if (radio) radio.checked = true;
+    if (pr.selected && pr.selected.length) selectedModels = pr.selected.slice();
+    $('opening-toggle').checked = pr.openingOn !== false;
     if (authState.mode === 'signed_out' || authState.mode === 'denied' || authState.mode === 'boot') {
       authState.mode = 'passcode';
       enterApp();
     }
+    renderModelOptions();
     syncChips();
     updateStartState();
     startMeeting();
@@ -892,7 +1084,7 @@
   async function refreshHealth(opts) {
     opts = opts || {};
     if (!API_BASE) {
-      health = { state: 'error', models: {}, error: 'no_base', passcodeRequired: false, modelNames: {}, auth: {} };
+      health = { state: 'error', models: {}, error: 'no_base', passcodeRequired: false, modelNames: {}, auth: {}, moderator: false, moderatorReady: false, moderatorEngine: '', tiers: {}, workersAi: {} };
       renderHealth();
       return health;
     }
@@ -911,26 +1103,81 @@
         passcodeRequired: !!data.passcodeRequired,
         modelNames: data.modelNames || {},
         auth: data.auth || {},
+        moderator: data.moderator !== false,
+        moderatorReady: !!data.moderatorReady,
+        moderatorEngine: data.moderatorEngine || '',
+        tiers: data.tiers || {},
+        workersAi: data.workersAi || {},
         error: ''
       };
     } catch (e) {
       health = {
-        state: 'error',
-        models: {}, passcodeRequired: false, modelNames: {}, auth: {},
+        state: 'error', models: {}, passcodeRequired: false, modelNames: {}, auth: {},
+        moderator: false, moderatorReady: false, moderatorEngine: '', tiers: {}, workersAi: {},
         error: (e && e.name === 'TimeoutError') ? 'timeout' : 'network'
       };
     }
+    if (health.state === 'ok') initModelSelection();
     renderHealth();
     return health;
   }
 
-  function hasAnyModel() {
-    return health.state === 'ok' && !!(health.models.gemini || health.models.openai);
+  function isModelAvailable(p) {
+    if (health.state !== 'ok') return false;
+    return !!health.models[p];
   }
 
-  function configuredProvidersFromHealth() {
-    if (health.state !== 'ok') return [];
-    return PROVIDER_ORDER.filter(function (p) { return !!health.models[p]; });
+  function availableModels() {
+    return PROVIDER_ORDER.filter(function (p) { return isModelAvailable(p); });
+  }
+
+  function hasAnyModel() {
+    return health.state === 'ok' && availableModels().length > 0;
+  }
+
+  function saveSelection() {
+    try { localStorage.setItem(STORAGE.models, JSON.stringify(selectedModels || [])); } catch (e) { /* 무시 */ }
+  }
+
+  function initModelSelection() {
+    var avail = availableModels();
+    var saved = null;
+    try { saved = JSON.parse(localStorage.getItem(STORAGE.models) || 'null'); } catch (e) { saved = null; }
+    var next = [];
+    if (Array.isArray(saved)) {
+      saved.forEach(function (p) {
+        if (avail.indexOf(p) !== -1 && next.indexOf(p) === -1 && next.length < MAX_SELECTED) next.push(p);
+      });
+    }
+    if (!next.length) {
+      DEFAULT_SELECTION.forEach(function (p) {
+        if (avail.indexOf(p) !== -1 && next.length < MAX_SELECTED) next.push(p);
+      });
+    }
+    if (!next.length) next = avail.slice(0, MAX_SELECTED);
+    selectedModels = next;
+  }
+
+  function toggleModel(p) {
+    if (current.running || current.starting) return;
+    if (!isModelAvailable(p)) {
+      showToast(p === 'openai' ? 'ChatGPT 는 OPENAI_API_KEY 를 등록하면 자동으로 합류해요.' : '지금은 이 모델을 사용할 수 없어요.');
+      return;
+    }
+    if (!selectedModels) selectedModels = [];
+    var idx = selectedModels.indexOf(p);
+    if (idx !== -1) {
+      if (selectedModels.length <= 1) { showToast('참여 AI 는 최소 1개 이상 선택해 주세요.'); return; }
+      selectedModels.splice(idx, 1);
+    } else {
+      if (selectedModels.length >= MAX_SELECTED) { showToast('참여 AI 는 최대 ' + MAX_SELECTED + '개까지 선택할 수 있어요.'); return; }
+      selectedModels.push(p);
+    }
+    // 순서는 항상 PROVIDER_ORDER 기준으로 정렬
+    selectedModels = PROVIDER_ORDER.filter(function (k) { return selectedModels.indexOf(k) !== -1; });
+    saveSelection();
+    renderModelOptions();
+    updateStartState();
   }
 
   function updatePill(node, state, text, title) {
@@ -941,22 +1188,114 @@
     if (title) node.title = title; else node.removeAttribute('title');
   }
 
+  function renderModelOptions() {
+    var wrap = $('model-options');
+    if (!wrap) return;
+    wrap.textContent = '';
+    PROVIDER_ORDER.forEach(function (p) {
+      var info = PROVIDERS[p];
+      var avail = isModelAvailable(p);
+      var isSel = avail && selectedModels && selectedModels.indexOf(p) !== -1;
+      var btn = el('button', 'model-option provider-' + p + (isSel ? ' is-selected' : '') + (avail ? '' : ' is-disabled'));
+      btn.type = 'button';
+      btn.setAttribute('data-model', p);
+      btn.setAttribute('aria-pressed', isSel ? 'true' : 'false');
+      if (!avail) btn.setAttribute('aria-disabled', 'true');
+
+      var av = el('span', 'model-avatar', info.monogram);
+      av.setAttribute('aria-hidden', 'true');
+      btn.appendChild(av);
+
+      var main = el('span', 'model-main');
+      var top = el('span', 'model-top');
+      top.appendChild(el('strong', 'model-label', providerLabel(p)));
+      var tierLabel = info.tierLabel;
+      var tierClass = info.tierClass;
+      if (!avail) {
+        if (p === 'openai') { tierLabel = '키 대기 중'; tierClass = 'tier-idle'; }
+        else { tierLabel = '사용 불가'; tierClass = 'tier-idle'; }
+      }
+      top.appendChild(el('span', 'tier-badge ' + tierClass, tierLabel));
+      main.appendChild(top);
+      main.appendChild(el('span', 'model-vendor', info.vendor + (avail ? '' : (p === 'openai' ? ' · OPENAI_API_KEY 등록 시 자동 합류' : ' · Workers AI 바인딩 필요'))));
+      main.appendChild(el('span', 'model-role', info.role));
+      if (isSubstituted(p)) {
+        main.appendChild(el('span', 'model-sub', info.requestedLabel + ' 는 2026-11-20 카탈로그 종료 → ' + shortModelName(effectiveModelName(p)) + ' 로 연결'));
+      }
+      btn.appendChild(main);
+
+      var check = el('span', 'model-check', '✓');
+      check.setAttribute('aria-hidden', 'true');
+      btn.appendChild(check);
+
+      btn.addEventListener('click', function () { toggleModel(p); });
+      wrap.appendChild(btn);
+    });
+
+    // footnote
+    var note = $('model-note');
+    if (note && health.state === 'ok') {
+      note.textContent = '';
+      note.appendChild(document.createTextNode('무료 모델만으로 회의를 열어요. Workers AI 는 '));
+      note.appendChild(el('b', null, '하루 10,000 뉴런'));
+      note.appendChild(document.createTextNode('까지 무료예요. 심층형(추론) 모델은 사고 과정 때문에 뉴런을 더 쓰고, Gemini 는 Workers AI 뉴런을 쓰지 않아요.'));
+      if (selectedModels) {
+        var n = selectedModels.filter(function (k) { return k !== 'gemini' && k !== 'openai'; }).length;
+        if (n) {
+          note.appendChild(document.createTextNode(' (지금 선택: Workers AI 모델 ' + n + '개)'));
+        }
+      }
+      var qSub = isSubstituted('qwen');
+      var dSub = isSubstituted('deepseek');
+      if (qSub || dSub) {
+        note.appendChild(document.createElement('br'));
+        note.appendChild(document.createTextNode('※ ' + (dSub ? 'DeepSeek R1 32B' : '') + (qSub && dSub ? ' · ' : '') + (qSub ? 'Qwen 3 30B' : '') + ' 는 2026-11-20 Workers AI 카탈로그에서 종료돼, 같은 역할의 무료 모델로 자동 연결했어요.'));
+      }
+    }
+  }
+
+  function renderModeratorPanel() {
+    var desc = $('moderator-desc');
+    if (!desc) return;
+    if (health.state !== 'ok') {
+      desc.textContent = '중립 진행자 — 개회·쟁점 정리와 최종 결론을 맡아요.';
+      return;
+    }
+    var eng = health.moderatorEngine || '';
+    if (eng === 'gemini') {
+      desc.textContent = '중립 진행자 — 개회·쟁점 정리와 최종 결론을 맡아요. 엔진: Gemini (' + (health.modelNames.gemini || 'gemini-2.5-flash') + ' · 무료 등급, Workers AI 뉴런 0)';
+    } else if (eng) {
+      desc.textContent = '중립 진행자 — 개회·쟁점 정리와 최종 결론을 맡아요. 엔진: ' + providerLabel(eng) + ' (' + (health.modelNames[eng] || '') + ') · Gemini 가 연결되지 않으면 사용 가능한 모델로 자동 대체돼요.';
+    } else {
+      desc.textContent = '중립 진행자 — 개회·쟁점 정리와 최종 결론을 맡아요. 지금은 사회자를 맡길 AI 가 없어요.';
+    }
+  }
+
   function renderHealth() {
-    var g = health.state === 'ok' && !!health.models.gemini;
-    var o = health.state === 'ok' && !!health.models.openai;
     if (health.state === 'ok') {
+      var g = !!health.models.gemini;
       updatePill($('pill-gemini'), g ? 'ok' : 'warn', g ? 'Gemini 연결됨' : 'Gemini 키 없음', g ? (health.modelNames.gemini || '') : 'Worker에 GEMINI_API_KEY를 등록해 주세요');
+      var ai = !!health.models.llama || !!health.models.qwen || !!health.models.deepseek;
+      updatePill($('pill-qwen'), ai ? 'ok' : 'warn', ai ? providerLabel('qwen') + ' 연결됨' : 'Workers AI 미연결', ai ? (health.modelNames.qwen || '') : 'wrangler.toml [ai] binding = "AI" 배포가 필요해요');
+      updatePill($('pill-llama'), ai ? 'ok' : 'warn', ai ? providerLabel('llama') + ' 연결됨' : 'Workers AI 미연결', ai ? (health.modelNames.llama || '') : 'wrangler.toml [ai] binding = "AI" 배포가 필요해요');
+      updatePill($('pill-deepseek'), ai ? 'ok' : 'warn', ai ? providerLabel('deepseek') + ' 연결됨' : 'Workers AI 미연결', ai ? (health.modelNames.deepseek || '') : 'wrangler.toml [ai] binding = "AI" 배포가 필요해요');
+      var o = !!health.models.openai;
       updatePill($('pill-openai'), o ? 'ok' : 'idle', o ? 'ChatGPT 연결됨' : 'ChatGPT 키 대기 중', o ? (health.modelNames.openai || '') : 'Worker에 OPENAI_API_KEY를 추가하면 바로 켜집니다');
     } else if (health.state === 'error') {
-      updatePill($('pill-gemini'), 'error', '서버 확인 불가', '중계 서버에 연결할 수 없어요');
-      updatePill($('pill-openai'), 'error', '서버 확인 불가', '중계 서버에 연결할 수 없어요');
+      ['pill-gemini', 'pill-qwen', 'pill-llama', 'pill-deepseek', 'pill-openai'].forEach(function (id) {
+        updatePill($(id), 'error', '서버 확인 불가', '중계 서버에 연결할 수 없어요');
+      });
     } else {
       updatePill($('pill-gemini'), 'checking', 'Gemini 확인 중…', '');
+      updatePill($('pill-qwen'), 'checking', '절약 모델 확인 중…', '');
+      updatePill($('pill-llama'), 'checking', 'Llama 확인 중…', '');
+      updatePill($('pill-deepseek'), 'checking', '심층 모델 확인 중…', '');
       updatePill($('pill-openai'), 'checking', 'ChatGPT 확인 중…', '');
     }
     renderServerBanner();
     renderSoloBanner();
-    updateModeText();
+    renderModelOptions();
+    renderModeratorPanel();
     renderPasscodeBar();
     updateStartState();
   }
@@ -991,8 +1330,8 @@
       return;
     }
     if (!hasAnyModel()) {
-      setBanner(banner, 'error', '서버에 AI 키가 아직 없어요',
-        'Cloudflare Worker Secret에 GEMINI_API_KEY(와 나중에 OPENAI_API_KEY)를 등록해 주세요.',
+      setBanner(banner, 'error', '서버에 쓸 수 있는 AI 가 아직 없어요',
+        'Cloudflare Worker Secret 에 GEMINI_API_KEY 를 등록하거나 Workers AI [ai] 바인딩을 연결해 주세요.',
         '다시 확인', function () { refreshHealth(); });
       return;
     }
@@ -1010,36 +1349,20 @@
     if (!solo) return;
     if (health.state !== 'ok') { solo.hidden = true; return; }
     var g = !!health.models.gemini;
-    var o = !!health.models.openai;
-    if (g && !o) {
+    var ai = !!health.models.llama || !!health.models.qwen || !!health.models.deepseek;
+    if (!ai && g) {
       solo.textContent = '';
       solo.appendChild(el('strong', 'banner-title', '지금은 Gemini만 연결돼 있어요.'));
-      solo.appendChild(document.createTextNode(' 2라운드에서는 Gemini가 1라운드 답을 스스로 비판·보완하는 ‘자기 교차 검토’로 진행하고, 최종 정리도 Gemini가 맡습니다. Worker Secret에 OPENAI_API_KEY를 추가하면 코드 수정 없이 ChatGPT와 교차 토론으로 바뀝니다.'));
+      solo.appendChild(document.createTextNode(' Workers AI 바인딩(wrangler.toml [ai] binding = "AI")을 배포하면 Llama·Qwen 자리·DeepSeek 자리 무료 모델이 자동으로 켜지고, 사회자도 계속 Gemini가 맡아요.'));
       solo.hidden = false;
-    } else if (!g && o) {
+    } else if (ai && !g) {
       solo.textContent = '';
-      solo.appendChild(el('strong', 'banner-title', '지금은 ChatGPT만 연결돼 있어요.'));
-      solo.appendChild(document.createTextNode(' 2라운드에서는 ChatGPT가 다른 관점으로 스스로 비판·보완하는 ‘자기 교차 검토’로 진행합니다. Worker Secret에 GEMINI_API_KEY를 추가하면 코드 수정 없이 Gemini와 교차 토론으로 바뀝니다.'));
+      solo.appendChild(el('strong', 'banner-title', 'Gemini 키가 없어 Workers AI 모델로 운영돼요.'));
+      solo.appendChild(document.createTextNode(' 사회자와 Gemini 자리는 사용 가능한 Workers AI 모델이 대신 맡아요. Worker Secret 에 GEMINI_API_KEY 를 추가하면 무료 등급 Gemini 가 코드 수정 없이 자동 합류합니다.'));
       solo.hidden = false;
     } else {
       solo.hidden = true;
     }
-  }
-
-  function updateModeText() {
-    var desc = $('mode-debate-desc');
-    if (!desc) return;
-    var g = health.state === 'ok' && !!health.models.gemini;
-    var o = health.state === 'ok' && !!health.models.openai;
-    if (g && o) desc.textContent = '각자 답변 → 서로 반박·보완 → 최종 종합 (기본)';
-    else if (g && !o) desc.textContent = 'Gemini 답변 → 자기 반박·보완 → 최종 종합 (ChatGPT 키 대기 중)';
-    else if (!g && o) desc.textContent = 'ChatGPT 답변 → 자기 반박·보완 → 최종 종합 (Gemini 키 대기 중)';
-    else desc.textContent = '각자 답변 → 서로 반박·보완 → 최종 종합 (기본)';
-  }
-
-  function currentMode() {
-    var r = document.querySelector('input[name="mode"]:checked');
-    return r && r.value === 'fast' ? 'fast' : 'debate';
   }
 
   function updateStartState() {
@@ -1047,27 +1370,25 @@
     var hint = $('setup-hint');
     if (!btn || !hint) return;
     var q = ($('question-input').value || '').trim();
-    var mode = currentMode();
+    var sel = (selectedModels || []).filter(isModelAvailable);
     if (current.running || current.starting) {
       btn.disabled = true;
       hint.textContent = current.starting ? '서버 상태를 확인하고 있어요…' : '회의가 진행 중이에요…';
       return;
     }
-    btn.disabled = !(health.state === 'ok' && hasAnyModel() && q.length > 0);
+    btn.disabled = !(health.state === 'ok' && hasAnyModel() && sel.length > 0 && q.length > 0);
     if (health.state === 'checking' || health.state === 'idle') { hint.textContent = '서버 상태를 확인하고 있어요…'; return; }
     if (health.state === 'error') { hint.textContent = '중계 서버에 연결되면 회의를 시작할 수 있어요.'; return; }
-    if (!hasAnyModel()) { hint.textContent = '서버에 AI 키를 등록하면 시작할 수 있어요.'; return; }
+    if (!hasAnyModel()) { hint.textContent = '서버에 AI 키 또는 Workers AI 바인딩을 연결하면 시작할 수 있어요.'; return; }
+    if (!sel.length) { hint.textContent = '참여 AI 를 1개 이상 선택해 주세요.'; return; }
     if (!q) { hint.textContent = '안건을 입력하거나 추천 안건을 눌러 주세요.'; return; }
-    var duo = !!(health.models.gemini && health.models.openai);
-    if (mode === 'debate') {
-      hint.textContent = duo
-        ? '두 AI가 각자 답한 뒤 서로 검토하고 최종 정리까지 진행합니다 — 모델 호출 약 5회.'
-        : PROVIDERS[configuredProvidersFromHealth()[0]].label + '가 답한 뒤 스스로 검토하고 최종 정리까지 진행합니다 — 모델 호출 약 3회.';
-    } else {
-      hint.textContent = duo
-        ? '두 AI의 답변만 받아 나란히 비교합니다 — 모델 호출 2회.'
-        : '답변 1개만 받아 빠르게 확인합니다 — 모델 호출 1회.';
-    }
+    var openingOn = $('opening-toggle') ? $('opening-toggle').checked : true;
+    var calls = (openingOn ? 1 : 0) + sel.length * 2 + 1;
+    var names = sel.map(function (p) { return providerLabel(p); }).join(' + ');
+    var modName = health.moderatorEngine === 'gemini' ? 'Gemini' : (health.moderatorEngine ? providerLabel(health.moderatorEngine) : '사회자');
+    var tip = names + ' + 사회자(' + modName + ') · AI 호출 약 ' + calls + '회';
+    if (sel.indexOf('deepseek') !== -1) tip += ' · 심층형은 추론 토큰만큼 뉴런을 더 써요';
+    hint.textContent = tip + '.';
   }
 
   function syncChips() {
@@ -1080,7 +1401,7 @@
   }
 
   /* ========================================================================
-   *  답변 카드
+   *  답변 카드 (회의 라운드 · 사회자 공용)
    * ====================================================================== */
 
   function appendInline(parent, text) {
@@ -1110,23 +1431,37 @@
     }
   }
 
+  function createReasoningBox(reasoning) {
+    var details = el('details', 'reasoning-box');
+    details.appendChild(el('summary', null, '사고 과정 보기 (' + fmtNum(String(reasoning || '').length) + '자)'));
+    var body = el('div', 'reasoning-body', String(reasoning || ''));
+    details.appendChild(body);
+    return details;
+  }
+
   function createSeatCard(provider, opts) {
     opts = opts || {};
-    var p = PROVIDERS[provider];
+    var isMod = provider === 'moderator';
+    var info = isMod ? null : PROVIDERS[provider];
+    var label = opts.label || (isMod ? '사회자' : providerLabel(provider));
+    var vendor = isMod ? '중립 진행자' : info.vendor;
+    var monogram = opts.monogram || providerAvatar(provider);
+    var roleText = opts.roleText || (isMod ? '중립 진행자 — 회의를 진행하고 정리합니다.' : info.role);
+
     var root = el('article', 'msg-card provider-' + provider);
     root.setAttribute('data-state', 'waiting');
 
-    var card = { provider: provider, root: root, state: 'waiting', text: '', timer: null, startedAt: 0 };
+    var card = { provider: provider, label: label, root: root, state: 'waiting', text: '', timer: null, startedAt: 0 };
 
     var head = el('header', 'msg-head');
-    var av = el('span', 'avatar', p.monogram);
+    var av = el('span', 'avatar', monogram);
     av.setAttribute('aria-hidden', 'true');
     var idBox = el('div', 'msg-id');
     var nameEl = el('h4', 'msg-name');
-    nameEl.appendChild(el('span', 'model-name', p.label));
+    nameEl.appendChild(el('span', 'model-name', label));
     if (opts.lensLabel) nameEl.appendChild(el('span', 'lens-label', ' · ' + opts.lensLabel));
-    nameEl.appendChild(el('span', 'vendor', p.vendor));
-    var roleEl = el('p', 'role', opts.roleText || p.role);
+    nameEl.appendChild(el('span', 'vendor', vendor));
+    var roleEl = el('p', 'role', roleText);
     idBox.appendChild(nameEl);
     idBox.appendChild(roleEl);
 
@@ -1145,25 +1480,28 @@
     var meta = el('div', 'msg-meta');
     meta.hidden = true;
     var body = el('div', 'msg-body is-placeholder');
+    var reasoningHost = el('div', 'reasoning-host');
     var foot = el('footer', 'msg-foot');
     foot.hidden = true;
     var copyBtn = el('button', 'btn-mini', '답변 복사');
     copyBtn.type = 'button';
     copyBtn.addEventListener('click', function () {
       copyText(card.text).then(function (ok) {
-        showToast(ok ? p.label + ' 답변을 복사했어요.' : '복사가 막혀 있어요. 회의록 저장을 이용해 주세요.');
+        showToast(ok ? label + ' 답변을 복사했어요.' : '복사가 막혀 있어요. 회의록 저장을 이용해 주세요.');
       });
     });
     foot.appendChild(copyBtn);
 
     root.appendChild(head);
     root.appendChild(body);
+    root.appendChild(reasoningHost);
     root.appendChild(meta);
     root.appendChild(foot);
 
     card._badgeText = badgeText;
     card._badgeSpin = badgeSpin;
     card._body = body;
+    card._reasoningHost = reasoningHost;
     card._meta = meta;
     card._foot = foot;
     card._nameEl = nameEl;
@@ -1184,6 +1522,7 @@
       card.setBadge('waiting', '대기');
       body.className = 'msg-body is-placeholder';
       body.textContent = text || '아직 차례가 아니에요.';
+      reasoningHost.textContent = '';
       meta.hidden = true; meta.textContent = '';
       foot.hidden = true;
     };
@@ -1193,13 +1532,14 @@
       card.setBadge('active', '생각 중');
       body.className = 'msg-body is-placeholder';
       body.textContent = '';
+      reasoningHost.textContent = '';
       var sp = el('span', 'spinner');
       sp.setAttribute('aria-hidden', 'true');
-      var label = el('span', 'active-label', (text || '답변을 쓰고 있어요') + ' · ');
+      var labelEl = el('span', 'active-label', (text || '답변을 쓰고 있어요') + ' · ');
       var elapsed = el('span', 'elapsed', '0.0초');
       body.appendChild(sp);
       body.appendChild(document.createTextNode(' '));
-      body.appendChild(label);
+      body.appendChild(labelEl);
       body.appendChild(elapsed);
       meta.hidden = true; meta.textContent = '';
       foot.hidden = true;
@@ -1212,11 +1552,15 @@
       card.text = data.text || '';
       card.setBadge('done', '완료');
       body.className = 'msg-body';
+      reasoningHost.textContent = '';
+      if (data.reasoning) reasoningHost.appendChild(createReasoningBox(data.reasoning));
       setRichText(body, card.text);
       meta.textContent = '';
       if (data.model) meta.appendChild(el('span', 'meta-chip meta-model', data.model));
+      if (data.engine) meta.appendChild(el('span', 'meta-chip', '엔진: ' + data.engine));
       if (typeof data.ms === 'number') meta.appendChild(el('span', 'meta-chip', fmtSec(data.ms)));
       if (data.usage && data.usage.totalTokens) meta.appendChild(el('span', 'meta-chip', fmtNum(data.usage.totalTokens) + ' 토큰'));
+      if (typeof data.neurons === 'number') meta.appendChild(el('span', 'meta-chip meta-neurons', '≈ ' + fmtNeurons(data.neurons) + ' 뉴런'));
       if (data.truncated) meta.appendChild(el('span', 'meta-chip meta-warn', '길이 제한에 닿아 일부 생략'));
       meta.hidden = false;
       foot.hidden = false;
@@ -1227,6 +1571,7 @@
       card.setBadge('error', '오류');
       body.className = 'msg-body';
       body.textContent = '';
+      reasoningHost.textContent = '';
       body.appendChild(el('p', 'error-title', '답변을 받지 못했어요'));
       body.appendChild(el('p', 'error-msg', message || '알 수 없는 오류가 났어요.'));
       meta.hidden = true; meta.textContent = '';
@@ -1238,11 +1583,12 @@
       card.setBadge('absent', '키 대기 중');
       body.className = 'msg-body is-placeholder';
       body.textContent = '';
+      reasoningHost.textContent = '';
       if (title) body.appendChild(el('p', 'absent-title', title));
       if (desc) body.appendChild(el('p', 'absent-desc', desc));
       meta.hidden = true; meta.textContent = '';
       foot.hidden = true;
-      root.setAttribute('aria-label', p.label + ' 자리 — 키 대기 중');
+      root.setAttribute('aria-label', label + ' 자리 — 키 대기 중');
     };
     card.setSkipped = function (text) {
       card.stopTimer();
@@ -1250,6 +1596,7 @@
       card.setBadge('skipped', '건너뜀');
       body.className = 'msg-body is-placeholder';
       body.textContent = text || '이 단계는 진행하지 않았어요.';
+      reasoningHost.textContent = '';
       meta.hidden = true; meta.textContent = '';
       foot.hidden = true;
     };
@@ -1259,22 +1606,20 @@
       card.setBadge('skipped', '중지');
       body.className = 'msg-body is-placeholder';
       body.textContent = '중지했어요.';
+      reasoningHost.textContent = '';
       meta.hidden = true; meta.textContent = '';
       foot.hidden = true;
     };
     return card;
   }
 
-  function createFinalCard(provider, note) {
-    var p = PROVIDERS[provider];
-    var card = createSeatCard(provider, {
-      roleText: '정리자 · ' + p.label + (note ? ' (' + note + ')' : '') + ' — 합의점·쟁점·추천 실행안·확인 필요 사항을 한 장으로 정리합니다.'
+  function createFinalCard(note) {
+    var card = createSeatCard('moderator', {
+      label: '사회자 최종 결론',
+      lensLabel: '중립 정리',
+      roleText: '합의점·쟁점·추천 실행안·확인 필요 사항을 회의록 한 장으로 정리합니다.' + (note ? ' (' + note + ')' : '')
     });
     card.root.classList.add('final-card');
-    var nameEl = card._nameEl;
-    nameEl.textContent = '';
-    nameEl.appendChild(el('span', 'model-name', '최종 종합 결론'));
-    nameEl.appendChild(el('span', 'lens-label', ' · ' + p.label + ' 정리'));
     return card;
   }
 
@@ -1300,7 +1645,7 @@
     } else if (state === 'skipped') {
       icon.textContent = '–';
     } else {
-      icon.textContent = key === 'r1' ? '1' : (key === 'r2' ? '2' : '3');
+      icon.textContent = node.getAttribute('data-num') || '';
     }
   }
 
@@ -1308,34 +1653,26 @@
     $('round2-title').textContent = soloNow ? '2라운드 · 자기 교차 검토' : '2라운드 · 교차 검증';
     $('round2-note').textContent = soloNow
       ? '1라운드 답을 다른 관점으로 스스로 비판·보완합니다'
-      : '상대 답변을 읽고 반박·보완합니다';
+      : '다른 AI들의 답변을 읽고 반박·보완합니다';
     $('step-r2-name').textContent = soloNow ? '2라운드 · 자기 교차 검토' : '2라운드 · 교차 검증';
-  }
-
-  function updateStepNames(solo, label) {
-    $('round1-title').textContent = solo ? '1라운드 · 답변' : '1라운드 · 각자 답변';
-    $('step-r1-name').textContent = solo ? '1라운드 · ' + label + ' 답변' : '1라운드 · 각자 답변';
-    applyRound2Labels(solo);
-    $('step-final-name').textContent = '최종 종합';
   }
 
   function buildRound1Grid(run) {
     var grid = $('round1-grid');
     grid.textContent = '';
     run.cards.r1 = {};
-    PROVIDER_ORDER.forEach(function (p) {
-      var configured = run.configured.indexOf(p) !== -1;
+    run.selected.forEach(function (p) {
       var card = createSeatCard(p);
       run.cards.r1[p] = card;
       grid.appendChild(card.root);
-      if (configured) {
-        card.setWaiting('곧 답변을 시작해요.');
-      } else {
-        card.setAbsent(PROVIDERS[p].label + ' 키 대기 중', p === 'openai'
-          ? 'OpenAI API 키가 아직 Worker에 등록되지 않았어요. Worker Secret에 OPENAI_API_KEY를 추가하면 이 자리에서 ChatGPT가 합류합니다.'
-          : 'Gemini API 키가 아직 Worker에 등록되지 않았어요. Cloudflare Secret에 GEMINI_API_KEY를 추가해 주세요.');
-      }
+      card.setWaiting('곧 답변을 시작해요.');
     });
+    // ChatGPT 자리 유지: OPENAI_API_KEY 미등록 시 "키 대기 중" 카드
+    if (!isModelAvailable('openai') && run.selected.indexOf('openai') === -1) {
+      var oc = createSeatCard('openai');
+      oc.setAbsent('ChatGPT 키 대기 중', 'OPENAI_API_KEY 가 아직 Worker 에 등록되지 않았어요. Worker Secret 에 추가하면 이 자리에서 ChatGPT 가 합류합니다.');
+      grid.appendChild(oc.root);
+    }
   }
 
   function buildRound2Grid(run, soloNow, r1Ok) {
@@ -1343,30 +1680,26 @@
     grid.textContent = '';
     run.cards.r2 = {};
     applyRound2Labels(soloNow);
-    PROVIDER_ORDER.forEach(function (p) {
+    run.selected.forEach(function (p) {
       var card;
       if (r1Ok.indexOf(p) !== -1) {
         if (soloNow) {
-          var lens = SELF_REVIEW[p].lensText;
+          var lens = SELF_REVIEW_LENS[p] || '다른 각도';
           card = createSeatCard(p, {
             lensLabel: '자기 교차 검토',
-            roleText: '1라운드 답을 떼어 놓고 ' + lens + '으로 스스로 비판·보완합니다.'
+            roleText: '1라운드 답을 떼어 놓고 "' + lens + '" 관점으로 스스로 비판·보완합니다.'
           });
-          card.setWaiting('곧 검토를 시작해요.');
         } else {
-          var other = r1Ok.filter(function (q) { return q !== p; })[0];
+          var others = r1Ok.filter(function (q) { return q !== p; }).map(function (q) { return providerLabel(q); });
           card = createSeatCard(p, {
-            lensLabel: PROVIDERS[other].label + ' 답변 검토',
-            roleText: PROVIDERS[other].label + '의 1라운드 답변을 읽고 동의·반박·보완할 점을 짚습니다.'
+            lensLabel: others.join('·') + ' 답변 검토',
+            roleText: others.join(', ') + '의 1라운드 답변을 읽고 동의·반박·보완할 점을 짚습니다.'
           });
-          card.setWaiting('곧 검토를 시작해요.');
         }
-      } else if (run.configured.indexOf(p) !== -1) {
-        card = createSeatCard(p);
-        card.setSkipped('1라운드에서 답변을 받지 못해 2라운드를 건너뛰었어요.');
+        card.setWaiting('곧 검토를 시작해요.');
       } else {
         card = createSeatCard(p);
-        card.setAbsent(PROVIDERS[p].label + ' 키 대기 중', '키가 등록되면 여기서 상대 답변을 검토합니다.');
+        card.setSkipped('1라운드에서 답변을 받지 못해 2라운드를 건너뛰었어요.');
       }
       run.cards.r2[p] = card;
       grid.appendChild(card.root);
@@ -1376,8 +1709,7 @@
   function buildFinalPlaceholder(run, text) {
     var grid = $('final-grid');
     grid.textContent = '';
-    var card = createSeatCard('gemini', { lensLabel: '정리자', roleText: '최종 종합을 만들지 못했어요.' });
-    card.root.classList.add('final-card');
+    var card = createFinalCard('');
     card.setSkipped(text);
     grid.appendChild(card.root);
     run.cards.final = card;
@@ -1399,25 +1731,56 @@
     });
   }
 
-  async function doRound1(run, p, soloStart) {
+  function pickResult(p, res) {
+    return {
+      ok: true, provider: res.data.provider || p, engine: res.data.engine || '', model: res.data.model,
+      text: res.data.text, reasoning: res.data.reasoning || '', truncated: res.data.truncated,
+      usage: res.data.usage, neurons: res.data.neurons, ms: res.data.ms, tier: res.data.tier
+    };
+  }
+
+  async function doOpening(run) {
+    var card = run.cards.opening;
+    if (!card) return;
+    if (run.aborted) { card.setStopped(); return; }
+    card.setActive('사회자가 개회·쟁점을 정리하고 있어요');
+    var res = await callChat(run, {
+      provider: 'moderator',
+      messages: [{ role: 'user', content: openingUserPrompt(run.question) }],
+      system: MODERATOR_OPENING_SYSTEM,
+      temperature: 0.5,
+      maxTokens: 500
+    });
+    if (run !== current) return;
+    if (res.ok) {
+      run.results.opening = pickResult('moderator', res);
+      card.setDone(run.results.opening);
+    } else {
+      run.results.opening = { ok: false, provider: 'moderator', error: res.code, message: res.message };
+      if (res.code === 'ABORTED') card.setStopped(); else card.setError(res.code, res.message);
+      if (!res.authHandled) run.hadError = true;
+    }
+  }
+
+  function openingTextOf(run) {
+    return (run.results.opening && run.results.opening.ok) ? run.results.opening.text : '';
+  }
+
+  async function doRound1(run, p) {
     var card = run.cards.r1[p];
     if (!card) return;
     if (run.aborted) { card.setStopped(); return; }
     card.setActive('1라운드 답변을 쓰고 있어요');
-    var prompt = r1UserPrompt(p, run.question, soloStart);
     var res = await callChat(run, {
       provider: p,
-      messages: [{ role: 'user', content: prompt }],
-      system: PROVIDERS[p].system,
+      messages: [{ role: 'user', content: r1UserPrompt(p, run.question, openingTextOf(run)) }],
+      system: seatSystem(p),
       temperature: 0.7,
-      maxTokens: 900
+      maxTokens: PROVIDERS[p].maxTokens
     });
     if (run !== current) return;
     if (res.ok) {
-      run.results.r1[p] = {
-        ok: true, provider: p, text: res.data.text, model: res.data.model,
-        usage: res.data.usage, ms: res.data.ms, truncated: res.data.truncated
-      };
+      run.results.r1[p] = pickResult(p, res);
       card.setDone(run.results.r1[p]);
     } else {
       run.results.r1[p] = { ok: false, provider: p, error: res.code, message: res.message };
@@ -1430,34 +1793,28 @@
     var card = run.cards.r2[p];
     if (!card) return;
     if (run.aborted) { card.setStopped(); return; }
-    card.setActive(soloNow ? '스스로 비판·보완하고 있어요' : '상대 답변을 검토하고 있어요');
+    card.setActive(soloNow ? '스스로 비판·보완하고 있어요' : '다른 AI들의 답변을 검토하고 있어요');
     var own = run.results.r1[p];
     var messages;
     var system;
     if (soloNow) {
       messages = [
-        { role: 'user', content: r1UserPrompt(p, run.question, true) },
+        { role: 'user', content: r1UserPrompt(p, run.question, openingTextOf(run)) },
         { role: 'assistant', content: own.text },
-        { role: 'user', content: selfReviewUserPrompt(run.question, own.text, p) }
+        { role: 'user', content: selfReviewUserPrompt(run.question, own.text, p, openingTextOf(run)) }
       ];
-      system = SELF_REVIEW[p].system;
+      system = selfReviewSystem(p);
     } else {
-      var other = r1Ok.filter(function (q) { return q !== p; })[0];
-      var otherText = run.results.r1[other].text;
-      messages = [
-        { role: 'user', content: r1UserPrompt(p, run.question, false) },
-        { role: 'assistant', content: own.text },
-        { role: 'user', content: r2UserPrompt(p, run.question, other, otherText) }
-      ];
-      system = PROVIDERS[p].system;
+      var others = r1Ok.filter(function (q) { return q !== p; }).map(function (q) {
+        return { key: q, label: providerLabel(q), text: run.results.r1[q].text };
+      });
+      messages = [{ role: 'user', content: r2UserPrompt(p, run.question, openingTextOf(run), others) }];
+      system = seatSystem(p);
     }
-    var res = await callChat(run, { provider: p, messages: messages, system: system, temperature: 0.7, maxTokens: 900 });
+    var res = await callChat(run, { provider: p, messages: messages, system: system, temperature: 0.7, maxTokens: PROVIDERS[p].maxTokens });
     if (run !== current) return;
     if (res.ok) {
-      run.results.r2[p] = {
-        ok: true, provider: p, text: res.data.text, model: res.data.model,
-        usage: res.data.usage, ms: res.data.ms, truncated: res.data.truncated
-      };
+      run.results.r2[p] = pickResult(p, res);
       card.setDone(run.results.r2[p]);
     } else {
       run.results.r2[p] = { ok: false, provider: p, error: res.code, message: res.message };
@@ -1467,70 +1824,78 @@
   }
 
   async function doFinal(run, r1Ok, r2Ok, soloNow) {
-    var order = [];
-    if (r1Ok.indexOf('openai') !== -1) order.push('openai');
-    if (r1Ok.indexOf('gemini') !== -1) order.push('gemini');
+    var grid = $('final-grid');
+    grid.textContent = '';
+    var fcard = createFinalCard('');
+    grid.appendChild(fcard.root);
+    run.cards.final = fcard;
+    if (run.aborted) { fcard.setStopped(); return; }
+    fcard.setActive('사회자가 회의록을 정리하고 있어요');
+
     var entries = [];
     r1Ok.forEach(function (p) {
-      entries.push({ title: PROVIDERS[p].label + ' 1라운드', text: run.results.r1[p].text });
+      entries.push({ title: providerLabel(p) + ' 1라운드', text: run.results.r1[p].text });
     });
     r2Ok.forEach(function (p) {
       var title;
-      if (soloNow) {
-        title = PROVIDERS[p].label + ' 2라운드 (자기 교차 검토)';
-      } else {
-        var other = r1Ok.filter(function (q) { return q !== p; })[0];
-        title = PROVIDERS[p].label + ' 2라운드 (' + PROVIDERS[other].label + ' 답변 검토)';
+      if (soloNow) title = providerLabel(p) + ' 2라운드 (자기 교차 검토)';
+      else {
+        var others = r1Ok.filter(function (q) { return q !== p; }).map(function (q) { return providerLabel(q); });
+        title = providerLabel(p) + ' 2라운드 (' + others.join('·') + ' 답변 검토)';
       }
       entries.push({ title: title, text: run.results.r2[p].text });
     });
-    var prompt = finalUserPrompt(run.question, entries, soloNow);
-    var grid = $('final-grid');
-    var lastErr = null;
-    for (var i = 0; i < order.length; i++) {
-      var sp = order[i];
-      var note = i > 0 ? (PROVIDERS[order[0]].label + ' 대신 ' + PROVIDERS[sp].label + '가 정리') : '';
-      var fcard = createFinalCard(sp, note);
-      grid.textContent = '';
-      grid.appendChild(fcard.root);
-      run.cards.final = fcard;
-      if (run.aborted) { fcard.setStopped(); return; }
-      fcard.setActive('회의록을 정리하고 있어요');
-      var res = await callChat(run, {
-        provider: sp,
-        messages: [{ role: 'user', content: prompt }],
-        system: SYNTH_SYSTEM,
-        temperature: 0.5,
-        maxTokens: 1200
-      });
-      if (run !== current) return;
-      if (res.ok) {
-        run.results.final = {
-          ok: true, provider: sp, text: res.data.text, model: res.data.model,
-          usage: res.data.usage, ms: res.data.ms, truncated: res.data.truncated
-        };
-        fcard.setDone(run.results.final);
-        $('final-note').textContent = '정리자: ' + PROVIDERS[sp].label + (note ? ' (' + note + ')' : '');
-        return;
-      }
-      if (res.code === 'ABORTED') { fcard.setStopped(); return; }
-      if (res.authHandled) { fcard.setStopped(); return; }
-      lastErr = res;
-      run.hadError = true;
-      fcard.setError(res.code, res.message);
+    var prompt = finalUserPrompt(run.question, openingTextOf(run), entries, r1Ok.length);
+    var res = await callChat(run, {
+      provider: 'moderator',
+      messages: [{ role: 'user', content: prompt }],
+      system: MODERATOR_FINAL_SYSTEM,
+      temperature: 0.5,
+      maxTokens: 1100
+    });
+    if (run !== current) return;
+    if (res.ok) {
+      run.results.final = pickResult('moderator', res);
+      fcard.setDone(run.results.final);
+      $('final-note').textContent = '사회자 정리 · ' + (run.results.final.engine ? ('엔진 ' + run.results.final.engine + ' · ') : '') + (run.results.final.model || '');
+      return;
     }
-    run.results.final = { ok: false, error: lastErr ? lastErr.code : 'ERROR', message: lastErr ? lastErr.message : '최종 종합을 만들지 못했어요.' };
+    if (res.code === 'ABORTED') { fcard.setStopped(); return; }
+    if (res.authHandled) { fcard.setStopped(); return; }
+    run.hadError = true;
+    fcard.setError(res.code, res.message);
+    run.results.final = { ok: false, error: res.code, message: res.message };
   }
 
   async function executeRun(run) {
     try {
+      // ① 사회자 개회 · 쟁점 정리
+      if (run.openingOn) {
+        setStep('open', 'active');
+        $('round-open').hidden = false;
+        $('open-grid').textContent = '';
+        var openCard = createSeatCard('moderator', {
+          label: '사회자',
+          lensLabel: '개회 · 쟁점 정리',
+          roleText: '중립 진행자 — 안건을 소개하고 핵심 쟁점과 확인할 질문을 정리합니다.'
+        });
+        run.cards.opening = openCard;
+        $('open-grid').appendChild(openCard.root);
+        await doOpening(run);
+        if (run !== current) return;
+        if (run.aborted) return;
+        setStep('open', run.results.opening && run.results.opening.ok ? 'done' : 'error');
+      } else {
+        setStep('open', 'skipped');
+        $('round-open').hidden = true;
+      }
+
+      // ② 1라운드 · 각자 답변
       setStep('r1', 'active');
       $('round1').hidden = false;
-      var r1Providers = run.configured.slice();
-      var soloStart = r1Providers.length === 1;
-      await Promise.all(r1Providers.map(function (p) { return doRound1(run, p, soloStart); }));
+      await Promise.all(run.selected.map(function (p) { return doRound1(run, p); }));
       if (run !== current) return;
-      var r1Ok = r1Providers.filter(function (p) { return run.results.r1[p] && run.results.r1[p].ok; });
+      var r1Ok = run.selected.filter(function (p) { return run.results.r1[p] && run.results.r1[p].ok; });
       if (run.aborted) return;
       setStep('r1', r1Ok.length ? 'done' : 'error');
       run.r1Ok = r1Ok;
@@ -1539,29 +1904,14 @@
         run.hadError = true;
         setStep('r2', 'skipped');
         setStep('final', 'skipped');
-        if (run.mode === 'debate') {
-          buildRound2Grid(run, true, []);
-          $('round2').hidden = false;
-          run.cards.r2 = {};
-          $('round2-grid').textContent = '';
-          PROVIDER_ORDER.forEach(function (p) {
-            var c = createSeatCard(p);
-            c.setSkipped('1라운드 응답이 없어 2라운드를 진행하지 않았어요.');
-            run.cards.r2[p] = c;
-            $('round2-grid').appendChild(c.root);
-          });
-          buildFinalPlaceholder(run, '1라운드 응답이 없어 최종 종합을 만들지 못했어요. 위 오류 안내를 확인한 뒤 다시 시도해 주세요.');
-          $('round-final').hidden = false;
-        }
+        buildRound2Grid(run, true, []);
+        $('round2').hidden = false;
+        buildFinalPlaceholder(run, '1라운드 응답이 없어 사회자 최종 결론을 만들지 못했어요. 위 오류 안내를 확인한 뒤 다시 시도해 주세요.');
+        $('round-final').hidden = false;
         return;
       }
 
-      if (run.mode === 'fast') {
-        setStep('r2', 'skipped');
-        setStep('final', 'skipped');
-        return;
-      }
-
+      // ③ 2라운드 · 교차 검증 (또는 자기 교차 검토)
       var soloNow = r1Ok.length < 2;
       buildRound2Grid(run, soloNow, r1Ok);
       $('round2').hidden = false;
@@ -1577,10 +1927,11 @@
       if (!r2Ok.length) {
         run.hadError = true;
         setStep('final', 'skipped');
-        buildFinalPlaceholder(run, '2라운드 응답이 없어 최종 종합을 만들지 못했어요. 위 오류 안내를 확인한 뒤 다시 시도해 주세요.');
+        buildFinalPlaceholder(run, '2라운드 응답이 없어 사회자 최종 결론을 만들지 못했어요. 위 오류 안내를 확인한 뒤 다시 시도해 주세요.');
         return;
       }
 
+      // ④ 사회자 최종 결론
       setStep('final', 'active');
       await doFinal(run, r1Ok, r2Ok, soloNow);
       if (run !== current) return;
@@ -1595,25 +1946,55 @@
   }
 
   function markLeftoverCards(run) {
-    var i, p;
-    for (i = 0; i < PROVIDER_ORDER.length; i++) {
-      p = PROVIDER_ORDER[i];
-      var c1 = run.cards.r1[p];
+    var c1, c2;
+    if (run.cards.opening) {
+      if (run.cards.opening.state === 'waiting') run.cards.opening.setSkipped(run.aborted ? '중지되어 진행하지 않았어요.' : '진행하지 않았어요.');
+      if (run.cards.opening.state === 'active') run.cards.opening.setStopped();
+    }
+    run.selected.forEach(function (p) {
+      c1 = run.cards.r1[p];
       if (c1 && c1.state === 'waiting') c1.setSkipped(run.aborted ? '중지되어 진행하지 않았어요.' : '진행하지 않았어요.');
       if (c1 && c1.state === 'active') c1.setStopped();
-      var c2 = run.cards.r2[p];
+      c2 = run.cards.r2[p];
       if (c2 && c2.state === 'waiting') c2.setSkipped(run.aborted ? '중지되어 진행하지 않았어요.' : '진행하지 않았어요.');
       if (c2 && c2.state === 'active') c2.setStopped();
-    }
+    });
     var cf = run.cards.final;
     if (cf) {
       if (cf.state === 'waiting') cf.setSkipped(run.aborted ? '중지되어 진행하지 않았어요.' : '진행하지 않았어요.');
       if (cf.state === 'active') cf.setStopped();
     }
-    var keys = ['r1', 'r2', 'final'];
-    for (i = 0; i < keys.length; i++) {
-      var node = $('step-' + keys[i]);
-      if (node && node.getAttribute('data-state') === 'active') setStep(keys[i], 'skipped');
+    ['open', 'r1', 'r2', 'final'].forEach(function (k) {
+      var node = $('step-' + k);
+      if (node && node.getAttribute('data-state') === 'active') setStep(k, 'skipped');
+    });
+  }
+
+  function sumNeurons(run) {
+    var total = 0, count = 0;
+    function add(res) {
+      if (res && res.ok && typeof res.neurons === 'number' && isFinite(res.neurons)) { total += res.neurons; count++; }
+    }
+    add(run.results.opening);
+    run.selected.forEach(function (p) { add(run.results.r1[p]); add(run.results.r2[p]); });
+    add(run.results.final);
+    (run.qa || []).forEach(function (item) { if (item.type === 'qa') add(item); });
+    return { total: total, count: count };
+  }
+
+  function updateNeurons(run) {
+    if (!run) return;
+    var s = sumNeurons(run);
+    var line = $('meeting-neurons');
+    var note = $('export-note');
+    if (s.count > 0) {
+      var pct = Math.min(100, Math.round((s.total / 10000) * 100));
+      var text = 'Workers AI 사용량: 약 ' + fmtNeurons(s.total) + ' 뉴런 · 하루 무료 10,000 뉴런의 약 ' + pct + '%';
+      if (line) { line.textContent = text; line.hidden = false; }
+      if (note) { note.textContent = '이번 회의 + Q&A 예상 사용량 — ' + text; note.hidden = false; }
+    } else {
+      if (line) { line.hidden = true; line.textContent = ''; }
+      if (note) { note.hidden = true; note.textContent = ''; }
     }
   }
 
@@ -1623,24 +2004,34 @@
     run.starting = false;
     setRunning(false);
     markLeftoverCards(run);
-    var r1OkCount = PROVIDER_ORDER.filter(function (p) { return run.results.r1[p] && run.results.r1[p].ok; }).length;
-    run.duoActual = r1OkCount >= 2;
-    var hasAnyText = r1OkCount > 0 || !!(run.results.final && run.results.final.ok);
+    var r1OkCount = run.selected.filter(function (p) { return run.results.r1[p] && run.results.r1[p].ok; }).length;
+    var finalOk = !!(run.results.final && run.results.final.ok);
+    var hasAnyText = r1OkCount > 0 || finalOk;
     var showBar = hasAnyText || run.hadError || run.aborted;
     $('export-bar').hidden = !showBar;
     $('btn-copy-all').hidden = !hasAnyText;
     $('btn-download-md').hidden = !hasAnyText;
     $('btn-download-txt').hidden = !hasAnyText;
     $('btn-retry').hidden = !(run.hadError || run.aborted);
+    updateNeurons(run);
+    if (hasAnyText && !run.aborted) {
+      qaTarget = 'moderator';
+      $('qa-card').hidden = false;
+      renderQaTargets(run);
+      renderQaAll(run);
+      updateQaForm();
+    } else {
+      $('qa-card').hidden = true;
+    }
     var appVisible = $('app-screen') && !$('app-screen').hidden;
     if (appVisible) {
       if (run.aborted && !run.authPrompted) showToast('회의를 중지했어요.');
       else if (!run.aborted && run.hadError) showToast('일부 단계에 문제가 있었어요. 안내를 확인해 주세요.');
-      else if (hasAnyText && !run.aborted) showToast('회의가 끝났어요. 회의록을 복사하거나 저장해 보세요.');
+      else if (hasAnyText && !run.aborted) showToast('회의가 끝났어요. 이어서 Q&A로 더 물어보거나 내 의견을 남겨 보세요.');
     }
     updateStartState();
     if (hasAnyText && !run.aborted) {
-      try { $('export-bar').scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) { /* 무시 */ }
+      try { $('qa-card').scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { /* 무시 */ }
     }
   }
 
@@ -1658,6 +2049,8 @@
     var q = ($('question-input').value || '').trim();
     if (!q) { showToast('회의 안건을 먼저 입력해 주세요.'); try { $('question-input').focus(); } catch (e) { /* 무시 */ } return; }
     if (q.length > MAX_QUESTION) { showToast('안건은 1500자 이내로 입력해 주세요.'); return; }
+    var sel = (selectedModels || []).filter(isModelAvailable);
+    if (!sel.length) { showToast('참여 AI 를 1개 이상 선택해 주세요.'); return; }
     current.starting = true;
     updateStartState();
     var h = await refreshHealth({ silent: true });
@@ -1667,50 +2060,55 @@
       showToast('중계 서버에 연결할 수 없어요. 잠시 후 다시 시도해 주세요.');
       return;
     }
-    var configured = PROVIDER_ORDER.filter(function (p) { return h.models && h.models[p]; });
-    if (!configured.length) {
+    sel = sel.filter(isModelAvailable);
+    if (!sel.length) {
       current.starting = false;
       updateStartState();
-      showToast('서버에 등록된 AI 키가 아직 없어요.');
+      showToast('선택한 모델을 지금 사용할 수 없어요. 참여 AI 를 다시 선택해 주세요.');
       return;
     }
-    var mode = currentMode();
+    var openingOn = $('opening-toggle') ? $('opening-toggle').checked : true;
     current.starting = false;
-    launchRun(q, mode, configured);
+    launchRun(q, sel, openingOn);
   }
 
-  function launchRun(q, mode, configured) {
+  function launchRun(q, sel, openingOn) {
     var nextId = (current && current.runId ? current.runId : 0) + 1;
-    current = {
-      runId: nextId, running: true, starting: false, aborted: false, authPrompted: false,
-      question: q, mode: mode, configured: configured.slice(),
-      cards: { r1: {}, r2: {}, final: null },
-      results: { r1: {}, r2: {}, final: null },
-      controllers: [], hadError: false, duoActual: false
-    };
+    current = createEmptyRun(nextId, q, sel, openingOn);
     var run = current;
-    var solo = configured.length === 1;
+    var solo = sel.length === 1;
+
     $('how-card').hidden = true;
     $('meeting').hidden = false;
     $('meeting-question').textContent = q;
-    var duoStart = configured.length >= 2;
-    if (mode === 'debate') {
-      $('meeting-mode').textContent = duoStart ? '2라운드 교차 검증 · Gemini × ChatGPT' : '2라운드 자기 교차 검토 · ' + PROVIDERS[configured[0]].label + ' 단독';
-      if (!duoStart) $('meeting-mode').textContent += ' (ChatGPT 키 대기 중)';
-    } else {
-      $('meeting-mode').textContent = duoStart ? '1라운드 빠른 비교 · Gemini × ChatGPT' : '1라운드 빠른 비교 · ' + PROVIDERS[configured[0]].label;
-    }
-    $('round1').hidden = false;
+    var modName = health.moderatorEngine === 'gemini' ? 'Gemini' : (health.moderatorEngine ? providerLabel(health.moderatorEngine) : '사회자');
+    $('meeting-mode').textContent = (solo ? '1개 AI 자기 교차 검토' : sel.length + '개 AI 교차 검증') + ' + 사회자(' + modName + ')';
+    $('step-open-name').textContent = openingOn ? '사회자 개회' : '사회자 개회 (생략)';
+    $('step-r1-name').textContent = solo ? '1라운드 · 답변' : '1라운드 · 각자 답변';
+    $('step-final-name').textContent = '사회자 최종 결론';
+    applyRound2Labels(solo);
+
+    $('round-open').hidden = true;
+    $('open-grid').textContent = '';
+    $('round1').hidden = true;
+    $('round1-grid').textContent = '';
     $('round2').hidden = true;
-    $('round-final').hidden = true;
     $('round2-grid').textContent = '';
+    $('round-final').hidden = true;
     $('final-grid').textContent = '';
     $('final-note').textContent = '';
+    $('qa-card').hidden = true;
+    $('qa-list').textContent = '';
+    $('qa-targets').textContent = '';
+    $('qa-input').value = '';
     $('export-bar').hidden = true;
+    $('meeting-neurons').hidden = true;
+    $('meeting-neurons').textContent = '';
+    setStep('open', 'waiting');
     setStep('r1', 'waiting');
     setStep('r2', 'waiting');
     setStep('final', 'waiting');
-    updateStepNames(solo, PROVIDERS[configured[0]].label);
+
     buildRound1Grid(run);
     setRunning(true);
     try { $('meeting').scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { /* 무시 */ }
@@ -1732,58 +2130,404 @@
     $('meeting').hidden = true;
     $('how-card').hidden = false;
     $('question-input').value = '';
+    $('round-open').hidden = true;
+    $('open-grid').textContent = '';
     $('round1-grid').textContent = '';
     $('round2-grid').textContent = '';
     $('final-grid').textContent = '';
+    $('qa-card').hidden = true;
+    $('qa-list').textContent = '';
+    $('qa-targets').textContent = '';
     $('export-bar').hidden = true;
-    current.results = { r1: {}, r2: {}, final: null };
-    current.cards = { r1: {}, r2: {}, final: null };
-    current.hadError = false;
-    current.aborted = false;
-    current.question = '';
+    $('meeting-neurons').hidden = true;
+    current = createEmptyRun(current.runId || 0, '', [], true);
+    current.running = false;
+    qaTarget = 'moderator';
     syncChips();
     updateStartState();
     try { $('question-input').focus(); } catch (e) { /* 무시 */ }
   }
 
   /* ========================================================================
-   *  회의록 내보내기
+   *  실시간 Q&A + 내 의견(사람)
+   * ====================================================================== */
+
+  function qaTargetName(target) {
+    if (target === 'moderator') return '사회자 · 전체 정리';
+    if (target === 'human') return '내 의견 · ' + HUMAN_NAME + ' (사람)';
+    return providerLabel(target);
+  }
+
+  function qaTargetsFor(run) {
+    var list = ['moderator'];
+    run.selected.forEach(function (p) { list.push(p); });
+    list.push('human');
+    return list;
+  }
+
+  function renderQaTargets(run) {
+    var wrap = $('qa-targets');
+    if (!wrap) return;
+    wrap.textContent = '';
+    var targets = qaTargetsFor(run);
+    if (targets.indexOf(qaTarget) === -1) qaTarget = 'moderator';
+    targets.forEach(function (t) {
+      var b = el('button', 'qa-target qtarget-' + t + (t === qaTarget ? ' is-active' : ''));
+      b.type = 'button';
+      b.setAttribute('data-target', t);
+      b.setAttribute('aria-pressed', t === qaTarget ? 'true' : 'false');
+      b.appendChild(el('span', 'qdot'));
+      var text;
+      if (t === 'moderator') text = '사회자 · 전체 정리';
+      else if (t === 'human') text = '내 의견 추가 · 사람(' + HUMAN_NAME + ')';
+      else text = providerLabel(t);
+      b.appendChild(el('span', null, text));
+      b.addEventListener('click', function () {
+        qaTarget = t;
+        renderQaTargets(run);
+        updateQaForm();
+      });
+      wrap.appendChild(b);
+    });
+  }
+
+  function updateQaForm() {
+    var input = $('qa-input');
+    var send = $('btn-qa-send');
+    var hint = $('qa-hint');
+    if (!input || !send || !hint) return;
+    var isHuman = qaTarget === 'human';
+    send.textContent = isHuman ? '의견 추가' : (qaTarget === 'moderator' ? '사회자에게 묻기' : providerLabel(qaTarget) + '에게 묻기');
+    if (isHuman) {
+      input.placeholder = '회의록에 남길 내 의견을 적어 주세요. 예) 저는 2차시 활동을 먼저 넣자는 의견에 동의합니다.';
+      hint.textContent = '내 의견은 회의록에 사람 발언으로 남고, 이후 모든 AI 답변과 재정리에 반영돼요.';
+    } else if (qaTarget === 'moderator') {
+      input.placeholder = '예) 2라운드에서 갈린 쟁점만 다시 정리해 주세요. / 내 의견을 반영해 최종 결론을 다시 정리해 주세요.';
+      hint.textContent = '사회자가 전체 회의 맥락과 내 의견을 반영해 답해요 · Ctrl+Enter로 전송';
+    } else {
+      input.placeholder = '예) 이 아이디어를 6070 어르신 수업에 바로 쓸 때 주의할 점은?';
+      hint.textContent = providerLabel(qaTarget) + '의 관점에서 회의 맥락 전체를 기억하고 답해요 · Ctrl+Enter로 전송';
+    }
+    send.disabled = !!(current && current.qaBusy);
+  }
+
+  /* 회의 맥락 조립 (Q&A·재정리 시 모든 AI가 공유) */
+  function buildMeetingContext(run) {
+    var r1Ok = run.selected.filter(function (p) { return run.results.r1[p] && run.results.r1[p].ok; });
+    var r2Ok = run.selected.filter(function (p) { return run.results.r2[p] && run.results.r2[p].ok; });
+    var finalOk = run.results.final && run.results.final.ok;
+    var openingOk = run.results.opening && run.results.opening.ok;
+
+    var headParts = [];
+    headParts.push('[안건]\n' + run.question);
+    if (openingOk) headParts.push('[사회자 개회 · 쟁점 정리]\n' + truncateText(run.results.opening.text, 800));
+
+    // 내 의견(사람)은 항상 온전히 포함
+    var humanParts = [];
+    var otherQaParts = [];
+    (run.qa || []).forEach(function (item) {
+      if (item.type === 'human') {
+        humanParts.push('[내 의견 — ' + HUMAN_NAME + '(사람)]\n' + item.text);
+      } else if (item.type === 'qa' && !item.pending && item.ok && item.text) {
+        var qLabel = item.isResummarize ? '내 의견 반영 재정리 요청' : truncateText(item.question, 240);
+        otherQaParts.push('[Q → ' + qaTargetName(item.target) + '] ' + qLabel + '\n[A] ' + truncateText(item.text, 450));
+      }
+    });
+    if (otherQaParts.length > 5) otherQaParts = otherQaParts.slice(otherQaParts.length - 5);
+
+    var tailParts = [];
+    if (humanParts.length) tailParts.push('[내 의견 기록 — 반드시 반영]\n' + humanParts.join('\n'));
+    if (finalOk) tailParts.push('[최종 결론 — 사회자]\n' + truncateText(run.results.final.text, 2200));
+    if (otherQaParts.length) tailParts.push('[앞선 추가 질문 · 답변]\n' + otherQaParts.join('\n\n'));
+
+    var fixedLen = headParts.join('\n\n').length + tailParts.join('\n\n').length + 40;
+    var entries = [];
+    r1Ok.forEach(function (p) { entries.push({ head: '[1라운드 — ' + providerLabel(p) + ']\n', text: run.results.r1[p].text }); });
+    r2Ok.forEach(function (p) {
+      var solo = r1Ok.length < 2;
+      entries.push({ head: '[2라운드 — ' + providerLabel(p) + (solo ? ' (자기 교차 검토)' : ' (교차 검증)') + ']\n', text: run.results.r2[p].text });
+    });
+    var remaining = MAX_CONTEXT_CHARS - fixedLen;
+    var per = entries.length ? Math.floor(remaining / entries.length) : 0;
+    per = Math.max(350, Math.min(1400, per));
+    var roundParts = entries.map(function (e) { return e.head + truncateText(e.text, per); });
+
+    var parts = headParts.concat(roundParts, tailParts);
+    return parts.join('\n\n');
+  }
+
+  function buildQaPayload(run, target, question, isResummarize) {
+    var context = buildMeetingContext(run);
+    var system;
+    var requestLead;
+    if (target === 'moderator') {
+      system = MODERATOR_QA_SYSTEM;
+      requestLead = isResummarize
+        ? '내 의견(사람)을 반영해 최종 결론을 다시 정리해 주세요. "## 최종 결론", "## 합의한 점", "## 맞선 쟁점", "## 추천 실행안", "## 확인이 필요한 것" 형식으로 간결하게 업데이트해 주세요.'
+        : '사회자로서 위 회의 맥락 전체를 반영해 아래 질문에 답해 주세요.';
+    } else {
+      system = seatSystem(target, QA_PARTICIPANT_NOTE);
+      requestLead = '위 회의 맥락 전체와 내 의견(사람)을 반영해, 당신(' + providerLabel(target) + ')의 관점에서 아래 질문에 답해 주세요.';
+    }
+    var content = '[회의 맥락]\n' + context + '\n\n[요청]\n' + requestLead + '\n질문: ' + question;
+    return {
+      provider: target === 'moderator' ? 'moderator' : target,
+      messages: [{ role: 'user', content: content }],
+      system: system,
+      temperature: target === 'moderator' ? 0.5 : 0.6,
+      maxTokens: target === 'moderator' ? 1000 : (PROVIDERS[target] ? PROVIDERS[target].maxTokens : 900)
+    };
+  }
+
+  function renderQaAll(run) {
+    var list = $('qa-list');
+    if (!list) return;
+    list.textContent = '';
+    (run.qa || []).forEach(function (item) { renderQaItem(run, item); });
+  }
+
+  function renderQaItem(run, item) {
+    var list = $('qa-list');
+    if (!list) return;
+    var turn = el('div', 'qa-turn');
+    turn.setAttribute('data-qa-id', String(item.id));
+    item._el = turn;
+
+    if (item.type === 'human') {
+      var q = el('div', 'qa-question is-human');
+      q.appendChild(el('span', 'qa-q-meta', '내 의견 · ' + HUMAN_NAME + ' (사람)'));
+      q.appendChild(document.createTextNode(item.text));
+      turn.appendChild(q);
+
+      var actions = el('div', 'qa-human-actions');
+      var b1 = el('button', 'btn-mini', '이 의견 반영해 사회자 재정리');
+      b1.type = 'button';
+      b1.addEventListener('click', function () {
+        sendQa({ target: 'moderator', text: RESUMMARIZE_PROMPT, isResummarize: true, displayQuestion: '내 의견 반영해 사회자 재정리' });
+      });
+      actions.appendChild(b1);
+      turn.appendChild(actions);
+      list.appendChild(turn);
+      return;
+    }
+
+    // 질문 말풍선
+    var qb = el('div', 'qa-question');
+    qb.appendChild(el('span', 'qa-q-meta', '질문 → ' + qaTargetName(item.target)));
+    qb.appendChild(document.createTextNode(item.displayQuestion || item.question));
+    turn.appendChild(qb);
+
+    // 답변 말풍선 (상태는 updateQaAnswerDom 이 채움)
+    var ans = el('article', 'qa-answer provider-' + (item.provider || item.target));
+    turn.appendChild(ans);
+    item._ans = ans;
+    list.appendChild(turn);
+    updateQaAnswerDom(run, item);
+  }
+
+  function qaAnswerHead(item) {
+    var head = el('div', 'qa-answer-head');
+    var isMod = item.provider === 'moderator';
+    var key = isMod ? 'moderator' : (item.provider || item.target);
+    if (key === 'moderator' && item.engine) key = item.engine;
+    var av = el('span', 'avatar', isMod ? '사' : providerAvatar(item.provider || item.target));
+    av.setAttribute('aria-hidden', 'true');
+    head.appendChild(av);
+    var nameText = isMod ? '사회자' : providerLabel(item.provider || item.target);
+    head.appendChild(el('span', 'qa-answer-name', nameText));
+    if (item.model) head.appendChild(el('span', 'qa-answer-model', item.model));
+    return head;
+  }
+
+  function updateQaAnswerDom(run, item) {
+    var ans = item._ans;
+    if (!ans) return;
+    ans.className = 'qa-answer provider-' + (item.provider || item.target);
+    ans.textContent = '';
+
+    if (item.type === 'qa' && item.pending) {
+      ans.classList.add('is-placeholder');
+      ans.appendChild(qaAnswerHead(item));
+      var body = el('div', 'qa-answer-body is-placeholder');
+      var sp = el('span', 'spinner');
+      sp.setAttribute('aria-hidden', 'true');
+      body.appendChild(sp);
+      body.appendChild(el('span', null, qaTargetName(item.target) + ' 답변을 쓰고 있어요 · '));
+      var elapsed = el('span', 'elapsed', '0.0초');
+      body.appendChild(elapsed);
+      ans.appendChild(body);
+      if (item._timer) clearInterval(item._timer);
+      item._timer = setInterval(function () {
+        try { elapsed.textContent = fmtSec(Date.now() - item.startedAt); } catch (e) { /* 무시 */ }
+      }, 100);
+      return;
+    }
+    if (item._timer) { clearInterval(item._timer); item._timer = null; }
+
+    if (item.ok) {
+      ans.appendChild(qaAnswerHead(item));
+      var meta = el('div', 'qa-answer-meta');
+      if (item.engine) meta.appendChild(el('span', 'meta-chip', '엔진: ' + item.engine));
+      if (typeof item.ms === 'number') meta.appendChild(el('span', 'meta-chip', fmtSec(item.ms)));
+      if (item.usage && item.usage.totalTokens) meta.appendChild(el('span', 'meta-chip', fmtNum(item.usage.totalTokens) + ' 토큰'));
+      if (typeof item.neurons === 'number') meta.appendChild(el('span', 'meta-chip meta-neurons', '≈ ' + fmtNeurons(item.neurons) + ' 뉴런'));
+      if (item.truncated) meta.appendChild(el('span', 'meta-chip meta-warn', '길이 제한에 닿아 일부 생략'));
+      if (meta.childNodes.length) ans.appendChild(meta);
+      if (item.reasoning) ans.appendChild(createReasoningBox(item.reasoning));
+      var rb = el('div', 'qa-answer-body');
+      setRichText(rb, item.text || '');
+      ans.appendChild(rb);
+      var foot = el('div', 'qa-answer-foot');
+      var copyBtn = el('button', 'btn-mini', '답변 복사');
+      copyBtn.type = 'button';
+      copyBtn.addEventListener('click', function () {
+        copyText(item.text).then(function (ok) { showToast(ok ? '답변을 복사했어요.' : '복사가 막혀 있어요. 회의록 저장을 이용해 주세요.'); });
+      });
+      foot.appendChild(copyBtn);
+      ans.appendChild(foot);
+      return;
+    }
+
+    // 오류
+    ans.appendChild(qaAnswerHead(item));
+    var eb = el('div', 'qa-answer-body');
+    eb.appendChild(el('p', 'error-title', '답변을 받지 못했어요'));
+    eb.appendChild(el('p', 'error-msg', item.message || '알 수 없는 오류가 났어요.'));
+    ans.appendChild(eb);
+    if (item.error !== 'ABORTED') {
+      var efoot = el('div', 'qa-answer-foot');
+      var retry = el('button', 'btn-mini', '다시 시도');
+      retry.type = 'button';
+      retry.addEventListener('click', function () { retryQa(run, item); });
+      efoot.appendChild(retry);
+      ans.appendChild(efoot);
+    }
+  }
+
+  var RESUMMARIZE_PROMPT = '위 \'내 의견(최대용)\'을 반영해 최종 결론을 다시 정리해 주세요. "## 최종 결론", "## 합의한 점", "## 맞선 쟁점", "## 추천 실행안", "## 확인이 필요한 것" 형식으로 간결하게 업데이트해 주세요.';
+
+  function addHumanOpinion(run, text) {
+    var item = { id: ++run.qaSeq, type: 'human', text: text, at: Date.now(), author: HUMAN_NAME };
+    run.qa.push(item);
+    renderQaItem(run, item);
+    $('qa-input').value = '';
+    updateNeurons(run);
+    try { item._el.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) { /* 무시 */ }
+    showToast('내 의견을 회의록에 남겼어요. 이어지는 질문과 재정리에 반영돼요.');
+  }
+
+  async function runQaRequest(run, item) {
+    item.pending = true;
+    item.startedAt = Date.now();
+    item.ok = false;
+    item.error = '';
+    item.message = '';
+    run.qaBusy = true;
+    updateQaAnswerDom(run, item);
+    updateQaForm();
+
+    var payload = buildQaPayload(run, item.target, item.rawQuestion || item.question, !!item.isResummarize);
+    var res = await callChat(run, payload);
+    item.pending = false;
+
+    if (run !== current) return;
+    if (res.ok) {
+      var picked = pickResult(item.target === 'moderator' ? 'moderator' : item.target, res);
+      item.ok = true;
+      item.text = picked.text;
+      item.reasoning = picked.reasoning || '';
+      item.model = picked.model;
+      item.ms = picked.ms;
+      item.usage = picked.usage;
+      item.neurons = picked.neurons;
+      item.truncated = picked.truncated;
+      item.provider = picked.provider;
+      item.engine = picked.engine || '';
+    } else {
+      item.ok = false;
+      item.error = res.code;
+      item.message = res.message;
+      item.provider = item.target;
+      if (res.code !== 'ABORTED' && !res.authHandled) run.hadError = true;
+    }
+    run.qaBusy = false;
+    updateQaAnswerDom(run, item);
+    updateQaForm();
+    updateNeurons(run);
+    try { if (item._el) item._el.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) { /* 무시 */ }
+  }
+
+  async function sendQa(opts) {
+    opts = opts || {};
+    var run = current;
+    if (!run || !run.question || run.running) return;
+    if (run.qaBusy) { showToast('앞선 답변을 기다리고 있어요.'); return; }
+
+    var target = opts.target || qaTarget;
+    var input = $('qa-input');
+    var text = (opts.text !== undefined ? String(opts.text) : (input.value || '')).trim();
+    if (!text) { showToast(target === 'human' ? '남길 의견을 입력해 주세요.' : '질문을 입력해 주세요.'); try { input.focus(); } catch (e) { /* 무시 */ } return; }
+    if (text.length > MAX_QA_CHARS && opts.text === undefined) { showToast('질문·의견은 1000자 이내로 입력해 주세요.'); return; }
+
+    if (target === 'human') {
+      addHumanOpinion(run, text);
+      return;
+    }
+
+    var item = {
+      id: ++run.qaSeq, type: 'qa', target: target, question: text, rawQuestion: text,
+      displayQuestion: opts.displayQuestion || '', isResummarize: !!opts.isResummarize,
+      pending: true, startedAt: Date.now(), at: Date.now()
+    };
+    run.qa.push(item);
+    if (opts.text === undefined) input.value = '';
+    renderQaItem(run, item);
+    runQaRequest(run, item);
+  }
+
+  function retryQa(run, item) {
+    if (!run || run.qaBusy) return;
+    runQaRequest(run, item);
+  }
+
+  /* ========================================================================
+   *  회의록 내보내기 (Q&A · 내 의견 포함)
    * ====================================================================== */
 
   function describeRunMode(run) {
-    var r1ok = PROVIDER_ORDER.filter(function (p) { return run.results.r1[p] && run.results.r1[p].ok; });
-    var duo = r1ok.length >= 2;
-    if (run.mode === 'fast') {
-      var names = r1ok.map(function (p) { return PROVIDERS[p].label; });
-      if (!names.length) names = run.configured.map(function (p) { return PROVIDERS[p].label; });
-      return '1라운드 빠른 비교 · ' + names.join(' × ') + (duo ? '' : ' 단독');
-    }
-    if (duo) return '2라운드 교차 검증 · Gemini × ChatGPT';
-    var who = r1ok.length ? PROVIDERS[r1ok[0]].label : (run.configured.length ? PROVIDERS[run.configured[0]].label : '');
-    return '2라운드 자기 교차 검토 · ' + who + ' 단독';
+    var r1ok = run.selected.filter(function (p) { return run.results.r1[p] && run.results.r1[p].ok; });
+    var names = r1ok.map(function (p) { return providerLabel(p); });
+    if (!names.length) names = run.selected.map(function (p) { return providerLabel(p); });
+    var kind = r1ok.length >= 2 ? '2라운드 교차 검증' : (r1ok.length === 1 ? '2라운드 자기 교차 검토' : '회의');
+    return kind + ' + 사회자(' + (run.results.final && run.results.final.engine ? '엔진 ' + run.results.final.engine + ' · ' : '') + '중립 정리) · ' + names.join(' × ');
   }
 
   function buildTranscript(run, format) {
     var md = format !== 'txt';
     var L = [];
     var now = new Date();
-    L.push(md ? '# AI 회의실 회의록' : 'AI 회의실 회의록');
+    L.push(md ? '# AI 회의실 v2 회의록' : 'AI 회의실 v2 회의록');
     L.push('');
     L.push('- 일시: ' + formatDateTime(now));
     L.push('- 안건: ' + run.question);
     L.push('- 진행 방식: ' + describeRunMode(run));
-    L.push('- 연결된 모델: ' + run.configured.map(function (p) { return PROVIDERS[p].label; }).join(', '));
+    L.push('- 참여 AI: ' + run.selected.map(function (p) {
+      return providerLabel(p) + (effectiveModelName(p) ? ' (' + effectiveModelName(p) + ')' : '');
+    }).join(', '));
 
     function pushAnswer(res, title) {
       L.push('');
       if (res && res.ok) {
         var meta = [];
         if (res.model) meta.push(res.model);
+        if (res.engine) meta.push('엔진 ' + res.engine);
         if (typeof res.ms === 'number') meta.push(fmtSec(res.ms));
         if (res.usage && res.usage.totalTokens) meta.push(fmtNum(res.usage.totalTokens) + ' 토큰');
+        if (typeof res.neurons === 'number') meta.push('≈ ' + fmtNeurons(res.neurons) + ' 뉴런');
         var suffix = meta.length ? ' (' + meta.join(' · ') + ')' : '';
         L.push(md ? ('### ' + title + suffix) : ('■ ' + title + suffix));
         L.push(res.text || '');
+        if (res.reasoning) L.push('_(사고 과정 ' + fmtNum(res.reasoning.length) + '자는 접어서 보관)_');
         if (res.truncated) L.push('(길이 제한에 닿아 일부 생략됨)');
       } else {
         L.push(md ? ('### ' + title + ' — 응답 없음') : ('■ ' + title + ' — 응답 없음'));
@@ -1791,59 +2535,89 @@
       }
     }
 
+    if (run.results.opening) {
+      L.push('');
+      L.push(md ? '## 사회자 개회 · 쟁점 정리' : '[사회자 개회 · 쟁점 정리]');
+      pushAnswer(run.results.opening, '사회자');
+    }
+
+    var r1Ok = run.selected.filter(function (p) { return run.results.r1[p] && run.results.r1[p].ok; });
     L.push('');
-    L.push(md ? ('## 1라운드 · ' + (run.duoActual ? '각자 답변' : '답변')) : ('[1라운드 · ' + (run.duoActual ? '각자 답변' : '답변') + ']'));
+    L.push(md ? ('## 1라운드 · ' + (r1Ok.length >= 2 ? '각자 답변' : '답변')) : ('[1라운드 · ' + (r1Ok.length >= 2 ? '각자 답변' : '답변') + ']'));
     var anyR1 = false;
-    PROVIDER_ORDER.forEach(function (p) {
+    run.selected.forEach(function (p) {
       var res = run.results.r1[p];
-      if (res) { anyR1 = true; pushAnswer(res, PROVIDERS[p].label + ' 1라운드'); }
+      if (res) { anyR1 = true; pushAnswer(res, providerLabel(p) + ' 1라운드'); }
     });
     if (!anyR1) { L.push(''); L.push('(1라운드 응답이 없어요.)'); }
 
-    if (run.mode === 'debate') {
-      var r1Ok = PROVIDER_ORDER.filter(function (p) { return run.results.r1[p] && run.results.r1[p].ok; });
-      var duo = r1Ok.length >= 2;
+    var r2Ok = run.selected.filter(function (p) { return run.results.r2[p] && run.results.r2[p].ok; });
+    if (r2Ok.length || r1Ok.length) {
+      var solo = r1Ok.length < 2;
       L.push('');
-      L.push(md ? ('## 2라운드 · ' + (duo ? '교차 검증' : '자기 교차 검토')) : ('[2라운드 · ' + (duo ? '교차 검증' : '자기 교차 검토') + ']'));
-      if (r1Ok.length) {
-        r1Ok.forEach(function (p) {
-          var res = run.results.r2[p];
-          if (!res) return;
-          var title;
-          if (duo) {
-            var other = r1Ok.filter(function (q) { return q !== p; })[0];
-            title = PROVIDERS[p].label + ' — ' + PROVIDERS[other].label + ' 답변 검토';
-          } else {
-            title = PROVIDERS[p].label + ' — 자기 교차 검토';
-          }
-          pushAnswer(res, title);
-        });
-      } else {
-        L.push('');
-        L.push('(1라운드 응답이 없어 2라운드를 진행하지 않았어요.)');
-      }
-
-      L.push('');
-      L.push(md ? '## 최종 종합 결론' : '[최종 종합 결론]');
-      var f = run.results.final;
-      if (f && f.ok) {
-        var fmeta = [];
-        if (f.model) fmeta.push(f.model);
-        if (typeof f.ms === 'number') fmeta.push(fmtSec(f.ms));
-        if (f.usage && f.usage.totalTokens) fmeta.push(fmtNum(f.usage.totalTokens) + ' 토큰');
-        var line = '정리자: ' + PROVIDERS[f.provider].label + (fmeta.length ? ' (' + fmeta.join(' · ') + ')' : '');
-        L.push(md ? ('_' + line + '_') : line);
-        L.push('');
-        L.push(f.text || '');
-      } else {
-        L.push('');
-        L.push('사유: ' + (f && f.message ? f.message : '최종 종합을 만들지 못했어요.'));
-      }
+      L.push(md ? ('## 2라운드 · ' + (solo ? '자기 교차 검토' : '교차 검증')) : ('[2라운드 · ' + (solo ? '자기 교차 검토' : '교차 검증') + ']'));
+      r2Ok.forEach(function (p) {
+        var title;
+        if (solo) title = providerLabel(p) + ' — 자기 교차 검토';
+        else {
+          var others = r1Ok.filter(function (q) { return q !== p; }).map(function (q) { return providerLabel(q); });
+          title = providerLabel(p) + ' — ' + others.join('·') + ' 답변 검토';
+        }
+        pushAnswer(run.results.r2[p], title);
+      });
     }
 
     L.push('');
+    L.push(md ? '## 최종 결론' : '[최종 결론]');
+    var f = run.results.final;
+    if (f && f.ok) {
+      var fmeta = [];
+      if (f.engine) fmeta.push('엔진 ' + f.engine);
+      if (f.model) fmeta.push(f.model);
+      if (typeof f.ms === 'number') fmeta.push(fmtSec(f.ms));
+      if (f.usage && f.usage.totalTokens) fmeta.push(fmtNum(f.usage.totalTokens) + ' 토큰');
+      if (typeof f.neurons === 'number') fmeta.push('≈ ' + fmtNeurons(f.neurons) + ' 뉴런');
+      var line = '정리: 사회자 (' + fmeta.join(' · ') + ')';
+      L.push(md ? ('_' + line + '_') : line);
+      L.push('');
+      L.push(f.text || '');
+    } else {
+      L.push('');
+      L.push('사유: ' + (f && f.message ? f.message : '최종 결론을 만들지 못했어요.'));
+    }
+
+    // 추가 질문 · 내 의견
+    if (run.qa && run.qa.length) {
+      L.push('');
+      L.push(md ? '## 추가 질문 · 내 의견 (Q&A)' : '[추가 질문 · 내 의견 (Q&A)]');
+      run.qa.forEach(function (item) {
+        L.push('');
+        if (item.type === 'human') {
+          L.push(md ? ('**내 의견 — ' + HUMAN_NAME + ' (사람):** ' + item.text) : ('내 의견 — ' + HUMAN_NAME + ' (사람): ' + item.text));
+          return;
+        }
+        var qText = item.displayQuestion || item.question;
+        L.push(md ? ('**Q. (' + qaTargetName(item.target) + ') ' + qText + '**') : ('Q. (' + qaTargetName(item.target) + ') ' + qText));
+        if (item.ok) {
+          var am = [];
+          if (item.engine) am.push('엔진 ' + item.engine);
+          if (item.model) am.push(item.model);
+          if (typeof item.ms === 'number') am.push(fmtSec(item.ms));
+          if (item.usage && item.usage.totalTokens) am.push(fmtNum(item.usage.totalTokens) + ' 토큰');
+          if (typeof item.neurons === 'number') am.push('≈ ' + fmtNeurons(item.neurons) + ' 뉴런');
+          L.push('A. (' + qaTargetName(item.target) + (am.length ? ' · ' + am.join(' · ') : '') + ')');
+          L.push(item.text || '');
+        } else {
+          L.push('A. 응답 없음 — ' + (item.message || '오류'));
+        }
+      });
+    }
+
+    var s = sumNeurons(run);
+    L.push('');
     L.push('---');
-    L.push('생성: AI 회의실 MVP · https://daeyongchoi.github.io/ai-council-mvp/');
+    if (s.count > 0) L.push('Workers AI 예상 사용량: 약 ' + fmtNeurons(s.total) + ' 뉴런 (하루 무료 10,000 뉴런)');
+    L.push('생성: AI 회의실 v2.0 · https://daeyongchoi.github.io/ai-council-mvp/');
     return L.join('\n');
   }
 
@@ -1851,7 +2625,7 @@
     if (!current || !current.question) return;
     var text = buildTranscript(current, 'md');
     copyText(text).then(function (ok) {
-      showToast(ok ? '회의록 전체를 복사했어요.' : '복사가 막혀 있어요. .txt 저장을 눌러 주세요.');
+      showToast(ok ? '회의록 전체(Q&A·내 의견 포함)를 복사했어요.' : '복사가 막혀 있어요. .txt 저장을 눌러 주세요.');
     });
   }
 
@@ -1904,9 +2678,9 @@
         try { $('question-input').focus(); } catch (e) { /* 무시 */ }
       });
     });
-    Array.prototype.slice.call(document.querySelectorAll('input[name="mode"]')).forEach(function (r) {
-      r.addEventListener('change', function () { updateStartState(); });
-    });
+
+    var openingToggle = $('opening-toggle');
+    if (openingToggle) openingToggle.addEventListener('change', function () { updateStartState(); });
 
     $('btn-start').addEventListener('click', startMeeting);
     $('btn-stop').addEventListener('click', stopMeeting);
@@ -1915,6 +2689,14 @@
     $('btn-download-txt').addEventListener('click', function () { onDownload('txt'); });
     $('btn-retry').addEventListener('click', function () { startMeeting(); });
     $('btn-new-meeting').addEventListener('click', onNewMeeting);
+
+    $('btn-qa-send').addEventListener('click', function () { sendQa(); });
+    $('qa-input').addEventListener('keydown', function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+        ev.preventDefault();
+        sendQa();
+      }
+    });
 
     document.addEventListener('keydown', function (ev) {
       if (ev.key === 'Escape' && $('passcode-modal') && !$('passcode-modal').hidden) closePasscodeModal(false);

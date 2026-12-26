@@ -1,27 +1,45 @@
 /**
  * ============================================================================
- *  AI 회의실 (AI Council MVP) — Cloudflare Worker 중계 서버
+ *  AI 회의실 v2.0 (AI Council) — Cloudflare Worker 중계 서버
  * ----------------------------------------------------------------------------
  *  · GET  /health      : 상태 확인 (키 등록 여부만 공개, 키 값은 절대 아님)
+ *                        models: { gemini, llama, deepseek, qwen, openai }, moderator: true
  *  · GET  /api/me      : 로그인한 사용자 확인 (소셜 로그인·허용 계정 검사)
- *  · POST /api/chat    : { provider: 'gemini'|'openai', messages: [...], system?, temperature?, maxTokens? }
- *  · POST /api/council : { question, mode?: 'debate'|'fast' } — 한 번의 호출로 회의 전체 진행(선택)
+ *  · POST /api/chat    : { provider: 'gemini'|'llama'|'deepseek'|'qwen'|'openai'|'moderator',
+ *                          messages: [...], system?, temperature?, maxTokens? }
+ *                        → { ok, provider, engine?, model, text, reasoning?, truncated,
+ *                            usage, neurons?, tier?, ms }
+ *  · POST /api/council : { question, participants?, mode?: 'debate'|'fast', opening? }
+ *                        — 한 번의 호출로 회의 전체 진행(선택)
  *  · OPTIONS *         : CORS 사전 요청
  *
- *  [보안 원칙]
+ *  [0원 v2 구성]
+ *   · Gemini     : Google AI Studio 무료 등급 (GEMINI_API_KEY)
+ *   · Llama 3.3 70B : Cloudflare Workers AI  @cf/meta/llama-3.3-70b-instruct-fp8-fast
+ *   · DeepSeek 자리(심층형) : Workers AI 무료 추론 모델 @cf/openai/gpt-oss-120b
+ *        ※ @cf/deepseek-ai/deepseek-r1-distill-qwen-32b 는 2026-11-20 카탈로그에서 종료(HTTP 410)
+ *        ※ @cf/deepseek-ai/deepseek-v4.1-flash-1214 는 Workers Paid 전용(HTTP 403)
+ *   · Qwen 자리(절약형)     : Workers AI @cf/zai-org/glm-4.7-flash
+ *        ※ @cf/qwen/qwen3-30b-a3b-fp8 는 2026-11-20 카탈로그에서 종료(HTTP 410)
+ *   · ChatGPT(openai) : 기존 자리 유지 (OPENAI_API_KEY 미등록 시 "키 대기 중")
+ *   · moderator  : 참여 AI 레지스트리와 완전히 분리된 중립 사회자 역할.
+ *                  Gemini(무료 등급) 우선 → Workers AI → OpenAI 순으로 자동 선택.
+ *   · Workers AI 는 하루 10,000 뉴런 무료(UTC 00:00 초기화). 응답의 usage.neurons 를 그대로 전달.
+ *   · <think>...</think> 사고 과정 태그는 본문(text)과 분리해 reasoning 으로 따로 돌려줍니다.
+ *
+ *  [보안 원칙 — 기존 설정 절대 유지]
  *  · API 키는 코드에 적지 않습니다. Cloudflare Secret 으로만 등록합니다.
  *        GEMINI_API_KEY, OPENAI_API_KEY, ACCESS_PASSCODE
  *  · 로그인 검증(기본): env.SUPABASE_URL · env.SUPABASE_ANON_KEY 가 있으면
  *    Authorization: Bearer <Supabase access_token> 을 Supabase /auth/v1/user 로 확인합니다.
- *    · env.ALLOWED_EMAILS      (쉼표 구분, 소문자 비교) — 예: you@example.com
+ *    · env.ALLOWED_EMAILS      (쉼표 구분, 소문자 비교)
  *    · env.ALLOWED_PROVIDER_IDS (쉼표 구분) — 카카오 등 provider 사용자 ID
- *    · 둘 중 하나라도 설정되면 "하나라도 일치"해야 통과(아니면 403). 둘 다 비면 로그인된 모든 사용자 허용.
+ *    · 둘 중 하나라도 설정되면 "하나라도 일치"해야 통과(아니면 403).
  *  · env.ACCESS_PASSCODE 는 보조 수단: Bearer 없이 X-Council-Passcode(또는 본문 passcode)가 맞으면 통과.
- *  · OPENAI_API_KEY 가 비어 있어도 정상 동작합니다. (/health 의 models.openai = false,
- *    Gemini 단독 모드. 나중에 Secret 만 추가하면 코드 수정 없이 2개 모델 토론으로 전환)
+ *  · OPENAI_API_KEY 가 비어 있어도 정상 동작합니다.
  *
  *  [배포]
- *    Dashboard: Workers & Pages → Create Worker → 이름 ai-council-api → 이 파일 붙여넣기
+ *    wrangler.toml: [ai] binding = "AI"
  *    CLI      : cd worker && npx wrangler deploy
  * ============================================================================
  */
@@ -30,17 +48,25 @@ const DEFAULTS = {
   GEMINI_MODEL: 'gemini-2.5-flash',
   GEMINI_FALLBACK_MODELS: 'gemini-flash-latest,gemini-3.5-flash-lite',
   OPENAI_MODEL: 'gpt-4o-mini',
+  /* Workers AI (Cloudflare 무료 한도 10,000 Neurons/일) */
+  LLAMA_MODEL: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+  LLAMA_FALLBACK_MODELS: '@cf/meta/llama-4-scout-17b-16e-instruct,@cf/qwen/qwen3.8-27b',
+  DEEPSEEK_MODEL: '@cf/openai/gpt-oss-120b',
+  DEEPSEEK_FALLBACK_MODELS: '@cf/openai/gpt-oss-20b,@cf/qwen/qwen3.8-27b',
+  QWEN_MODEL: '@cf/zai-org/glm-4.7-flash',
+  QWEN_FALLBACK_MODELS: '@cf/google/gemma-4-26b-a4b-it,@cf/qwen/qwen3.8-27b',
   ALLOWED_ORIGIN: 'https://daeyongchoi.github.io,http://localhost,http://127.0.0.1',
   GEMINI_API_BASE: 'https://generativelanguage.googleapis.com/v1beta/models',
-  OPENAI_API_BASE: 'https://api.openai.com/v1/chat/completions'
+  OPENAI_API_BASE: 'https://api.openai.com/v1/chat/completions',
+  WORKERS_AI_FREE_NEURONS_PER_DAY: 10000
 };
 
 const LIMITS = {
-  MAX_BODY_CHARS: 48000,          // 요청 본문 전체 크기 상한
-  MAX_MESSAGES: 12,               // 한 요청에 담을 수 있는 메시지 수
-  MAX_ITEM_CHARS: 12000,          // 메시지 한 건의 최대 글자 수
-  MAX_TOTAL_MESSAGE_CHARS: 24000, // 메시지 전체 글자 수 상한
-  MAX_SYSTEM_CHARS: 6000,         // 시스템 프롬프트 상한
+  MAX_BODY_CHARS: 96000,          // 요청 본문 전체 크기 상한
+  MAX_MESSAGES: 24,               // 한 요청에 담을 수 있는 메시지 수 (Q&A 멀티턴 대비)
+  MAX_ITEM_CHARS: 16000,          // 메시지 한 건의 최대 글자 수 (회의 맥락 포함)
+  MAX_TOTAL_MESSAGE_CHARS: 36000, // 메시지 전체 글자 수 상한
+  MAX_SYSTEM_CHARS: 8000,         // 시스템 프롬프트 상한
   MAX_QUESTION_CHARS: 1500,       // /api/council 안건 길이 상한
   DEFAULT_MAX_TOKENS: 900,        // 기본 출력 토큰
   MAX_TOKENS_CAP: 1500,           // 출력 토큰 하드 상한 (요금 폭탄 방지)
@@ -49,7 +75,7 @@ const LIMITS = {
   RATE_LIMIT_PER_MINUTE: 30,      // 같은 IP 에서 1분에 호출 가능한 모델 호출 수(기본값)
   RATE_WINDOW_MS: 60000,
   DAILY_REQUEST_LIMIT: 600,       // 워커 인스턴스당 하루 모델 호출 상한(근사치). 0 = 끄기
-  UPSTREAM_TIMEOUT_MS: 50000      // Gemini/OpenAI 응답 대기 상한
+  UPSTREAM_TIMEOUT_MS: 55000      // Gemini/OpenAI/Workers AI 응답 대기 상한
 };
 
 const AUTH_LIMITS = {
@@ -70,7 +96,7 @@ const MESSAGES = {
   PASSCODE_REQUIRED: '접속 비밀번호가 필요해요. 화면의 비밀번호 입력창에 비밀번호를 넣어 주세요.',
   PASSCODE_INVALID: '접속 비밀번호가 일치하지 않아요. 다시 확인해 주세요.',
   ORIGIN_NOT_ALLOWED: '허용되지 않은 곳에서 보낸 요청이에요.',
-  INVALID_PROVIDER: 'provider 는 gemini 또는 openai 여야 해요.',
+  INVALID_PROVIDER: 'provider 는 gemini, llama, deepseek, qwen, openai, moderator 중 하나여야 해요.',
   EMPTY_MESSAGES: '보낼 메시지가 비어 있어요. 안건을 입력해 주세요.',
   TOO_MANY_MESSAGES: '대화 조각이 너무 많아요. 요청을 줄여 주세요.',
   ITEM_TOO_LONG: '한 메시지가 너무 길어요. 내용을 줄여 주세요.',
@@ -82,7 +108,12 @@ const MESSAGES = {
   DAILY_LIMITED: '오늘 워커 호출 한도를 다 썼어요. 내일 다시 열리거나 워커 설정(DAILY_REQUEST_LIMIT)에서 조정할 수 있어요.',
   GEMINI_NOT_CONFIGURED: 'Gemini API 키가 워커에 아직 등록되지 않았어요. Cloudflare Secret 에 GEMINI_API_KEY 를 추가해 주세요.',
   OPENAI_NOT_CONFIGURED: 'ChatGPT(OpenAI) API 키가 워커에 아직 등록되지 않았어요. Cloudflare Secret 에 OPENAI_API_KEY 를 추가하면 이 자리에서 ChatGPT 가 합류해요.',
-  NO_PROVIDER: 'Gemini·ChatGPT 어느 키도 워커에 등록되지 않았어요. Cloudflare Secret 에 GEMINI_API_KEY 를 추가해 주세요.',
+  WORKERS_AI_NOT_CONFIGURED: 'Workers AI 바인딩(env.AI)이 워커에 아직 연결되지 않았어요. wrangler.toml 의 [ai] binding = "AI" 로 배포해 주세요.',
+  WORKERS_AI_MODEL_UNAVAILABLE: 'Workers AI 무료 모델을 지금 호출할 수 없어요. 모델 이름이 바뀌었거나 무료 한도가 소진됐을 수 있어요. 잠시 후 다시 시도해 주세요.',
+  WORKERS_AI_NEURON_LIMIT: '오늘 Workers AI 무료 한도(10,000 뉴런)를 다 썼어요. UTC 00:00(한국 시간 오전 9시)에 초기화돼요. 그동안은 Gemini처럼 뉴런을 쓰지 않는 모델을 이용해 주세요.',
+  WORKERS_AI_BUSY: 'Workers AI 에 요청이 몰려 잠시 답변이 어려워요. 1~2분 뒤에 다시 시도해 주세요.',
+  MODERATOR_NOT_CONFIGURED: '사회자를 맡길 AI 가 아직 없어요. GEMINI_API_KEY 를 등록하거나 Workers AI 바인딩을 연결해 주세요.',
+  NO_PROVIDER: 'Gemini·Workers AI·ChatGPT 중 어느 것도 워커에 준비되지 않았어요. Cloudflare Secret 에 GEMINI_API_KEY 를 추가해 주세요.',
   AI_AUTH: 'API 키가 올바르지 않거나 권한이 없어요. Cloudflare Secret 의 키를 다시 확인해 주세요.',
   AI_BUSY: '지금 요청이 몰려 잠시 답변이 어려워요. 1~2분 뒤에 다시 시도해 주세요.',
   AI_QUOTA: 'OpenAI API 크레딧이 부족해요. OpenAI Platform 에서 크레딧을 충전하면 바로 다시 작동해요.',
@@ -95,6 +126,28 @@ const MESSAGES = {
   AI_ERROR: 'AI 서비스가 오류를 돌려줬어요. 잠시 후 다시 시도해 주세요.',
   INTERNAL: '일시적인 서버 오류가 발생했어요. 잠시 후 다시 시도해 주세요.'
 };
+
+/* Workers AI 무료 모델 가격표 (Neurons / 1M tokens) — 응답에 usage.neurons 가 없을 때 추정용 */
+const NEURON_RATES = {
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast': [26668, 204805],
+  '@cf/meta/llama-3.1-70b-instruct-fp8-fast': [26668, 204805],
+  '@cf/meta/llama-4-scout-17b-16e-instruct': [24545, 77273],
+  '@cf/meta/llama-3.1-8b-instruct-fp8-fast': [4119, 34868],
+  '@cf/openai/gpt-oss-120b': [31818, 68182],
+  '@cf/openai/gpt-20b': [18182, 27273],
+  '@cf/openai/gpt-oss-20b': [18182, 27273],
+  '@cf/zai-org/glm-4.7-flash': [5500, 36400],
+  '@cf/google/gemma-4-26b-a4b-it': [9091, 27273],
+  '@cf/google/gemma-3-12b-it': [31371, 50560],
+  '@cf/gemma-3-12b-it': [31371, 50560],
+  '@cf/qwen/qwen3.8-27b': [40909, 290909],
+  '@cf/qwen/qwen3-30b-a3b-fp8': [4625, 30475],
+  '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b': [45170, 443756],
+  '@cf/mistralai/mistral-small-3.1-24b-instruct': [31876, 50488]
+};
+
+const WORKERS_AI_PROVIDERS = ['llama', 'deepseek', 'qwen'];
+const ALL_PROVIDERS = ['gemini', 'qwen', 'llama', 'deepseek', 'openai'];
 
 /* --------------------------------------------------------------------------
  *  공통 유틸
@@ -119,6 +172,12 @@ function clampNumber(value, min, max, fallback) {
   return n;
 }
 
+function errorMessage(e) {
+  if (!e) return '';
+  if (typeof e === 'string') return e;
+  return String(e.message || e.error || e.toString() || '');
+}
+
 function jsonResponse(status, data, ctx, extraHeaders) {
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
@@ -137,6 +196,30 @@ function errorResponse(status, code, message, ctx, provider, extra) {
   if (provider) data.provider = provider;
   if (extra) Object.keys(extra).forEach(function (k) { data[k] = extra[k]; });
   return jsonResponse(status, data, ctx);
+}
+
+function withTimeout(promise, ms) {
+  return new Promise(function (resolve, reject) {
+    let done = false;
+    const timer = setTimeout(function () {
+      if (done) return;
+      done = true;
+      const err = new Error('UPSTREAM_TIMEOUT');
+      err.code = 'UPSTREAM_TIMEOUT';
+      reject(err);
+    }, ms);
+    Promise.resolve(promise).then(function (v) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(v);
+    }, function (e) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      reject(e);
+    });
+  });
 }
 
 /* --------------------------------------------------------------------------
@@ -197,8 +280,6 @@ function readPasscode(request, body) {
 
 /* --------------------------------------------------------------------------
  *  소셜 로그인 검증 (Supabase Auth) + 허용 계정 화이트리스트
- *    - 의존성 없이 Supabase /auth/v1/user 를 fetch 1회로 확인합니다.
- *    - 키 값(이메일·provider ID)은 Worker 환경변수/Secret 으로만 받습니다.
  * ------------------------------------------------------------------------ */
 
 function supabaseConfigured(env) {
@@ -216,11 +297,6 @@ function splitCsv(value) {
   return normalizeText(value).split(',').map(function (s) { return s.trim().toLowerCase(); }).filter(function (s) { return !!s; });
 }
 
-/**
- * Supabase user 객체에서 계정을 식별할 수 있는 값들(이메일·provider 사용자 ID 등)을 모읍니다.
- * 카카오 ID 는 identities[].id, user_metadata.provider_id / sub, user.id 등 위치가
- * Supabase 버전에 따라 달라서 모두 안전하게 모아 비교합니다.
- */
 function collectUserIdentifiers(user) {
   const ids = {};
   const emails = {};
@@ -246,12 +322,6 @@ function collectUserIdentifiers(user) {
   return { ids: Object.keys(ids), emails: Object.keys(emails) };
 }
 
-/**
- * 허용 계정 검사
- *   - ALLOWED_EMAILS 나 ALLOWED_PROVIDER_IDS 중 하나라도 설정돼 있으면
- *     "둘 중 하나라도 일치"해야 통과합니다. 아니면 403.
- *   - 둘 다 비어 있으면 로그인된 모든 사용자를 허용합니다.
- */
 function isUserAllowed(user, env) {
   const allowedEmails = splitCsv(env && env.ALLOWED_EMAILS);
   const allowedIds = splitCsv((env && env.ALLOWED_PROVIDER_IDS) || (env && env.ALLOWED_USER_IDS));
@@ -316,12 +386,6 @@ function publicUser(user) {
   };
 }
 
-/**
- * 요청 인증/인가 통합 검사.
- *  1) Supabase 가 설정돼 있으면: Bearer 토큰을 검증(+허용 계정) → 통과.
- *     Bearer 가 없고 ACCESS_PASSCODE 가 있으면 비밀번호 보조 수단 허용.
- *  2) Supabase 가 없으면: ACCESS_PASSCODE 가 있으면 비밀번호 검사, 없으면 통과(개발용).
- */
 async function authorizeRequest(request, body, env) {
   const hasSupabase = supabaseConfigured(env);
   const expectedPass = normalizeText(env && env.ACCESS_PASSCODE);
@@ -452,6 +516,10 @@ function normalizeProviderName(value) {
   const p = normalizeText(value).toLowerCase();
   if (p === 'gemini' || p === 'google') return 'gemini';
   if (p === 'openai' || p === 'chatgpt' || p === 'gpt') return 'openai';
+  if (p === 'llama' || p === 'llama3' || p === 'llama-3.3' || p === 'llama33') return 'llama';
+  if (p === 'deepseek' || p === 'deepseek-r1' || p === 'gpt-oss' || p === 'gptoss') return 'deepseek';
+  if (p === 'qwen' || p === 'qwen3' || p === 'glm') return 'qwen';
+  if (p === 'moderator' || p === 'host' || p === '사회자') return 'moderator';
   return '';
 }
 
@@ -519,14 +587,36 @@ function validateChatPayload(body) {
  *  provider 설정 확인
  * ------------------------------------------------------------------------ */
 
+function isAiBound(env) {
+  return !!(env && env.AI && typeof env.AI.run === 'function');
+}
+
 function providerConfigured(env, provider) {
   if (provider === 'gemini') return !!normalizeText(env && env.GEMINI_API_KEY);
   if (provider === 'openai') return !!normalizeText(env && env.OPENAI_API_KEY);
+  if (WORKERS_AI_PROVIDERS.indexOf(provider) !== -1) return isAiBound(env);
+  if (provider === 'moderator') return moderatorConfigured(env);
   return false;
 }
 
 function providerDisplayName(provider) {
-  return provider === 'openai' ? 'ChatGPT' : 'Gemini';
+  if (provider === 'openai') return 'ChatGPT';
+  if (provider === 'gemini') return 'Gemini';
+  if (provider === 'llama') return 'Llama 3.3 70B';
+  if (provider === 'deepseek') return 'GPT-OSS 120B';
+  if (provider === 'qwen') return 'GLM 4.7 Flash';
+  if (provider === 'moderator') return '사회자';
+  return provider;
+}
+
+function providerTier(provider) {
+  if (provider === 'gemini') return 'free';
+  if (provider === 'qwen') return 'saving';
+  if (provider === 'llama') return 'balanced';
+  if (provider === 'deepseek') return 'deep';
+  if (provider === 'openai') return 'paid';
+  if (provider === 'moderator') return 'moderator';
+  return '';
 }
 
 /* --------------------------------------------------------------------------
@@ -552,6 +642,35 @@ async function fetchWithTimeout(url, options, timeoutMs) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/* ==========================================================================
+ *  사고(think) 태그 분리 유틸
+ *    <think>...</think> → reasoning 으로 분리, 본문(text)은 깔끔하게
+ * ======================================================================== */
+
+function splitThinkTags(raw) {
+  let text = String(raw || '');
+  let reasoning = '';
+  // 닫힌 <think>...</think> 블록 (여러 개 가능)
+  const re = /<think>([\s\S]*?)<\/think>/gi;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const part = String(m[1] || '').trim();
+    if (part) reasoning += (reasoning ? '\n' : '') + part;
+  }
+  text = text.replace(re, '');
+  // 닫히지 않은 <think> (잘림) → 그 뒤는 모두 사고 과정으로
+  const openIdx = text.search(/<think>/i);
+  if (openIdx !== -1) {
+    const tail = text.slice(openIdx + 7).trim();
+    if (tail) reasoning += (reasoning ? '\n' : '') + tail;
+    text = text.slice(0, openIdx);
+  }
+  // 남은 태그 흔적 제거
+  text = text.replace(/<\/think>/gi, '').trim();
+  reasoning = reasoning.replace(/<\/?think>/gi, '').trim();
+  return { text: text, reasoning: reasoning };
 }
 
 /* ==========================================================================
@@ -721,7 +840,8 @@ async function callGemini(env, messages, system, opts) {
         model: r.model,
         text: r.text,
         truncated: !!r.truncated,
-        usage: r.usage
+        usage: r.usage,
+        tier: 'free'
       };
     }
     if (r.kind === 'next_model') {
@@ -729,7 +849,6 @@ async function callGemini(env, messages, system, opts) {
       continue;
     }
     if (r.kind === 'retry_no_thinking') {
-      // thinking 파라미터를 빼도 400 이면 이 모델은 건너뜀
       last = { status: 400, detail: 'thinking-param' };
       continue;
     }
@@ -851,7 +970,8 @@ async function callOpenAI(env, messages, system, opts) {
           promptTokens: u.prompt_tokens || 0,
           outputTokens: u.completion_tokens || 0,
           totalTokens: u.total_tokens || 0
-        }
+        },
+        tier: 'paid'
       };
     }
 
@@ -867,18 +987,337 @@ async function callOpenAI(env, messages, system, opts) {
   if (lastStatus === 429 && c.code === 'AI_QUOTA') {
     return { ok: false, provider: 'openai', status: 402, error: c.code, message: c.message };
   }
-  const status = lastStatus === 429 ? 503 : (lastStatus === 401 || lastStatus === 403 ? 502 : (lastStatus === 404 ? 502 : 502));
+  const status = lastStatus === 429 ? 503 : 502;
   return { ok: false, provider: 'openai', status: status, error: c.code, message: c.message };
 }
 
+/* ==========================================================================
+ *  Workers AI 호출 (Llama · DeepSeek 자리 · Qwen 자리)
+ *    · env.AI.run(model, inputs)
+ *    · 모델별 추가 옵션
+ *        gpt-oss-*      → reasoning_effort: 'low'  (추론 토큰 절약)
+ *        glm-* / gemma-* / qwen3* → chat_template_kwargs: { enable_thinking: false }
+ *    · 요청 모델이 없어졌거나(410) 무료 플랜에서 막히면(403) 자동으로 다음 무료 모델 시도
+ *    · 마지막으로 성공한 모델을 워커 메모리에 기억해 다음 호출은 바로 그 모델로
+ * ======================================================================== */
+
+const preferredWorkersModel = {};
+
+function workersAiModelSpecs(env, provider) {
+  const P = String(provider || '').toUpperCase();
+  const primary = normalizeText(env && env[P + '_MODEL']) ||
+    (provider === 'llama' ? DEFAULTS.LLAMA_MODEL : provider === 'deepseek' ? DEFAULTS.DEEPSEEK_MODEL : DEFAULTS.QWEN_MODEL);
+  let fallbackRaw = provider === 'llama' ? DEFAULTS.LLAMA_FALLBACK_MODELS : provider === 'deepseek' ? DEFAULTS.DEEPSEEK_FALLBACK_MODELS : DEFAULTS.QWEN_FALLBACK_MODELS;
+  if (env && env[P + '_FALLBACK_MODELS'] !== undefined && env[P + '_FALLBACK_MODELS'] !== null) {
+    fallbackRaw = String(env[P + '_FALLBACK_MODELS']);
+  }
+  const list = [primary].concat(fallbackRaw ? fallbackRaw.split(',') : []);
+  const seen = {};
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const model = normalizeText(list[i]);
+    if (model && !seen[model]) { seen[model] = true; out.push(model); }
+  }
+  const preferred = preferredWorkersModel[provider];
+  if (preferred) {
+    const idx = out.indexOf(preferred);
+    if (idx > 0) { out.splice(idx, 1); out.unshift(preferred); }
+  }
+  return out;
+}
+
+function workersAiCandidates(env, provider) {
+  return workersAiModelSpecs(env, provider);
+}
+
+function workersAiInputOptions(model) {
+  const m = String(model || '').toLowerCase();
+  const opts = {};
+  if (m.indexOf('gpt-oss') !== -1) opts.reasoning_effort = 'low';
+  if (m.indexOf('glm-') !== -1 || m.indexOf('gemma-') !== -1 || m.indexOf('qwen3') !== -1) {
+    opts.chat_template_kwargs = { enable_thinking: false };
+  }
+  return opts;
+}
+
+function buildWorkersAiMessages(messages, system, mergeSystem) {
+  const out = [];
+  if (system && !mergeSystem) out.push({ role: 'system', content: system });
+  const list = [];
+  for (let i = 0; i < messages.length; i++) {
+    const role = messages[i].role === 'assistant' ? 'assistant' : 'user';
+    list.push({ role: role, content: messages[i].content });
+  }
+  if (system && mergeSystem) {
+    if (list.length && list[0].role === 'user') {
+      list[0] = { role: 'user', content: system + '\n\n' + list[0].content };
+    } else {
+      list.unshift({ role: 'user', content: system });
+    }
+  }
+  return out.concat(list);
+}
+
+function isModelUnavailableMessage(lower) {
+  if (!lower) return false;
+  const keys = [
+    'deprecated', 'not found', 'no such model', 'does not exist', 'no longer',
+    'not available on the workers free plan', 'not available on workers free',
+    'paid plan', 'upgrade', 'unsupported model', 'not supported', 'not available',
+    '410', '404', '403'
+  ];
+  for (let i = 0; i < keys.length; i++) if (lower.indexOf(keys[i]) !== -1) return true;
+  return false;
+}
+
+function isBusyMessage(lower) {
+  if (!lower) return false;
+  const keys = ['429', 'rate limit', 'too many requests', 'capacity', 'overloaded', 'busy', 'try again later'];
+  for (let i = 0; i < keys.length; i++) if (lower.indexOf(keys[i]) !== -1) return true;
+  return false;
+}
+
+function isNeuronLimitMessage(lower) {
+  if (!lower) return false;
+  const keys = ['neuron', 'allocation', 'daily limit', 'free tier limit', 'quota', 'exceeded', '3021', '3040'];
+  for (let i = 0; i < keys.length; i++) if (lower.indexOf(keys[i]) !== -1) return true;
+  return false;
+}
+
+function normalizeAiUsage(u, model, reasoning) {
+  u = u || {};
+  const promptTokens = u.prompt_tokens || u.promptTokens || 0;
+  const outputTokens = u.completion_tokens || u.output_tokens || u.completionTokens || 0;
+  const totalTokens = u.total_tokens || u.totalTokens || (promptTokens + outputTokens);
+  let neurons = (typeof u.neurons === 'number' && isFinite(u.neurons)) ? u.neurons : null;
+  if (neurons === null) {
+    const rate = NEURON_RATES[String(model || '').toLowerCase()];
+    if (rate) neurons = (promptTokens / 1e6) * rate[0] + (outputTokens / 1e6) * rate[1];
+  }
+  if (neurons !== null) neurons = Math.round(neurons * 10) / 10;
+  const tokens = { promptTokens: promptTokens, outputTokens: outputTokens, totalTokens: totalTokens };
+  if (reasoning) tokens.reasoningChars = reasoning.length;
+  return { tokens: tokens, neurons: neurons };
+}
+
+function extractWorkersAiResult(data) {
+  let text = '';
+  let reasoning = '';
+  let finishReason = '';
+  let usage = null;
+  if (typeof data === 'string') {
+    text = data;
+  } else if (data && typeof data === 'object') {
+    usage = data.usage || null;
+    const choice = Array.isArray(data.choices) && data.choices[0] ? data.choices[0] : null;
+    if (choice) {
+      const msg = choice.message || {};
+      const content = msg.content;
+      if (typeof content === 'string') text = content;
+      else if (Array.isArray(content)) {
+        for (let i = 0; i < content.length; i++) {
+          if (content[i] && typeof content[i].text === 'string') text += content[i].text;
+        }
+      }
+      if (msg.reasoning_content) reasoning = String(msg.reasoning_content);
+      else if (msg.reasoning) reasoning = String(msg.reasoning);
+      finishReason = String(choice.finish_reason || '');
+    }
+    if (!text && typeof data.response === 'string') text = data.response;
+    if (!text && data.result && typeof data.result.response === 'string') text = data.result.response;
+  }
+  const split = splitThinkTags(text);
+  text = split.text;
+  if (split.reasoning) reasoning = reasoning ? (reasoning + '\n' + split.reasoning) : split.reasoning;
+  reasoning = reasoning.trim();
+  return { text: text, reasoning: reasoning, finishReason: finishReason, usage: usage };
+}
+
+function classifyWorkersAiError(msg) {
+  const lower = String(msg || '').toLowerCase();
+  if (lower.indexOf('timeout') !== -1) return { kind: 'timeout' };
+  if (isNeuronLimitMessage(lower) && !isModelUnavailableMessage(lower)) {
+    return { kind: 'busy', code: 'WORKERS_AI_NEURON_LIMIT', message: MESSAGES.WORKERS_AI_NEURON_LIMIT };
+  }
+  if (isModelUnavailableMessage(lower)) return { kind: 'next_model', status: 410, detail: String(msg || '').slice(0, 300) };
+  if (isBusyMessage(lower)) return { kind: 'busy', code: 'WORKERS_AI_BUSY', message: MESSAGES.WORKERS_AI_BUSY };
+  if (isNeuronLimitMessage(lower)) return { kind: 'busy', code: 'WORKERS_AI_NEURON_LIMIT', message: MESSAGES.WORKERS_AI_NEURON_LIMIT };
+  if (lower.indexOf('400') !== -1 || lower.indexOf('invalid') !== -1 || lower.indexOf('unsupported') !== -1 || lower.indexOf('role') !== -1) {
+    return { kind: 'retry_plain' };
+  }
+  return { kind: 'error', code: 'AI_ERROR', message: MESSAGES.AI_ERROR };
+}
+
+async function workersAiRunOnce(env, model, messages, system, opts, mergeSystem) {
+  const inputMessages = buildWorkersAiMessages(messages, system, !!mergeSystem);
+  const body = { messages: inputMessages, max_tokens: opts.maxTokens, temperature: opts.temperature };
+  if (!mergeSystem) Object.assign(body, workersAiInputOptions(model));
+
+  let data;
+  try {
+    data = await withTimeout(env.AI.run(model, body), LIMITS.UPSTREAM_TIMEOUT_MS);
+  } catch (e) {
+    const msg = errorMessage(e);
+    const cls = classifyWorkersAiError(msg);
+    if (cls.kind === 'retry_plain' && !mergeSystem) return cls;
+    if (cls.kind === 'retry_plain') return { kind: 'next_model', status: 400, detail: msg.slice(0, 300) };
+    return cls;
+  }
+
+  // 일부 경로는 예외 대신 { success:false, errors:[...] } 를 돌려줄 수 있음
+  if (data && data.success === false && Array.isArray(data.errors) && data.errors.length) {
+    const first = data.errors[0] || {};
+    const msg = String(first.message || first.error || '') + ' ' + String(first.code || '');
+    const cls = classifyWorkersAiError(msg);
+    if (cls.kind === 'retry_plain' && !mergeSystem) return cls;
+    if (cls.kind === 'retry_plain') return { kind: 'next_model', status: 400, detail: msg.slice(0, 300) };
+    return cls;
+  }
+
+  const parsed = extractWorkersAiResult(data);
+  if (!parsed.text) {
+    // 사고 과정만 나오고 본문이 비었거나 빈 응답 → 다음 모델 시도
+    return { kind: 'next_model', status: 502, detail: 'empty-response' };
+  }
+  const normalized = normalizeAiUsage(parsed.usage, model, parsed.reasoning);
+  return {
+    kind: 'ok',
+    model: model,
+    text: parsed.text,
+    reasoning: parsed.reasoning,
+    truncated: parsed.finishReason === 'length',
+    usage: normalized.tokens,
+    neurons: normalized.neurons
+  };
+}
+
+async function callWorkersAi(env, provider, messages, system, opts) {
+  if (!isAiBound(env)) {
+    return { ok: false, provider: provider, status: 503, error: 'WORKERS_AI_NOT_CONFIGURED', message: MESSAGES.WORKERS_AI_NOT_CONFIGURED };
+  }
+  const candidates = workersAiModelSpecs(env, provider);
+  let last = { status: 0, detail: '' };
+
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    let r = await workersAiRunOnce(env, model, messages, system, opts, false);
+    if (r.kind === 'retry_plain') {
+      r = await workersAiRunOnce(env, model, messages, system, opts, true);
+    }
+    if (r.kind === 'ok') {
+      preferredWorkersModel[provider] = model;
+      return {
+        ok: true,
+        provider: provider,
+        model: r.model,
+        text: r.text,
+        reasoning: r.reasoning || '',
+        truncated: !!r.truncated,
+        usage: r.usage,
+        neurons: r.neurons,
+        tier: providerTier(provider)
+      };
+    }
+    if (r.kind === 'next_model') {
+      last = { status: r.status, detail: r.detail || '' };
+      continue;
+    }
+    if (r.kind === 'timeout') {
+      return { ok: false, provider: provider, status: 504, error: 'AI_TIMEOUT', message: MESSAGES.AI_TIMEOUT };
+    }
+    if (r.kind === 'busy') {
+      return { ok: false, provider: provider, status: 503, error: r.code || 'WORKERS_AI_BUSY', message: r.message || MESSAGES.WORKERS_AI_BUSY };
+    }
+    return { ok: false, provider: provider, status: 502, error: r.code || 'AI_ERROR', message: r.message || MESSAGES.AI_ERROR };
+  }
+
+  return {
+    ok: false,
+    provider: provider,
+    status: 503,
+    error: 'WORKERS_AI_MODEL_UNAVAILABLE',
+    message: MESSAGES.WORKERS_AI_MODEL_UNAVAILABLE + (last.detail ? '' : '')
+  };
+}
+
+/* ==========================================================================
+ *  사회자(Moderator) — 참여 AI 레지스트리와 완전히 분리된 중립 진행자
+ *    · Gemini(무료 등급) 우선 → Workers AI → OpenAI 순
+ * ======================================================================== */
+
+function moderatorConfigured(env) {
+  return !!(normalizeText(env && env.GEMINI_API_KEY) || isAiBound(env) || normalizeText(env && env.OPENAI_API_KEY));
+}
+
+function moderatorEngineOrder(env) {
+  const order = [];
+  const requested = normalizeText(env && env.MODERATOR_ENGINE).toLowerCase();
+  const base = ['gemini', 'llama', 'qwen', 'deepseek', 'openai'];
+  if (requested && base.indexOf(requested) !== -1) order.push(requested);
+  for (let i = 0; i < base.length; i++) if (order.indexOf(base[i]) === -1) order.push(base[i]);
+  return order.filter(function (p) { return providerConfigured(env, p); });
+}
+
+async function callModerator(env, messages, system, opts) {
+  const order = moderatorEngineOrder(env);
+  if (!order.length) {
+    return { ok: false, provider: 'moderator', status: 503, error: 'MODERATOR_NOT_CONFIGURED', message: MESSAGES.MODERATOR_NOT_CONFIGURED };
+  }
+  let lastErr = null;
+  for (let i = 0; i < order.length; i++) {
+    const engine = order[i];
+    let r;
+    if (engine === 'gemini') r = await callGemini(env, messages, system, opts);
+    else if (engine === 'openai') r = await callOpenAI(env, messages, system, opts);
+    else r = await callWorkersAi(env, engine, messages, system, opts);
+
+    if (r && r.ok) {
+      return {
+        ok: true,
+        provider: 'moderator',
+        engine: engine,
+        model: r.model,
+        text: r.text,
+        reasoning: r.reasoning || '',
+        truncated: !!r.truncated,
+        usage: r.usage,
+        neurons: r.neurons,
+        tier: r.tier || providerTier(engine)
+      };
+    }
+    lastErr = r || lastErr;
+  }
+  return {
+    ok: false,
+    provider: 'moderator',
+    status: (lastErr && lastErr.status) || 503,
+    error: (lastErr && lastErr.error) || 'AI_ERROR',
+    message: (lastErr && lastErr.message) || MESSAGES.AI_ERROR
+  };
+}
+
+/* ==========================================================================
+ *  provider 디스패치
+ * ======================================================================== */
+
 async function callProvider(env, provider, messages, system, opts) {
   if (provider === 'gemini') return callGemini(env, messages, system, opts);
-  return callOpenAI(env, messages, system, opts);
+  if (provider === 'openai') return callOpenAI(env, messages, system, opts);
+  if (provider === 'moderator') return callModerator(env, messages, system, opts);
+  if (WORKERS_AI_PROVIDERS.indexOf(provider) !== -1) return callWorkersAi(env, provider, messages, system, opts);
+  return { ok: false, provider: provider, status: 400, error: 'INVALID_PROVIDER', message: MESSAGES.INVALID_PROVIDER };
 }
 
 /* ==========================================================================
  *  /api/chat
  * ======================================================================== */
+
+function notConfiguredResponse(provider) {
+  if (provider === 'gemini') return { status: 503, code: 'GEMINI_NOT_CONFIGURED', message: MESSAGES.GEMINI_NOT_CONFIGURED };
+  if (provider === 'openai') return { status: 503, code: 'OPENAI_NOT_CONFIGURED', message: MESSAGES.OPENAI_NOT_CONFIGURED };
+  if (provider === 'moderator') return { status: 503, code: 'MODERATOR_NOT_CONFIGURED', message: MESSAGES.MODERATOR_NOT_CONFIGURED };
+  return { status: 503, code: 'WORKERS_AI_NOT_CONFIGURED', message: MESSAGES.WORKERS_AI_NOT_CONFIGURED };
+}
 
 async function handleChat(request, env, ctx) {
   const parsed = await readJsonBody(request);
@@ -892,9 +1331,8 @@ async function handleChat(request, env, ctx) {
   if (v.error) return errorResponse(v.error.status, v.error.code, v.error.message, ctx);
 
   if (!providerConfigured(env, v.provider)) {
-    const code = v.provider === 'gemini' ? 'GEMINI_NOT_CONFIGURED' : 'OPENAI_NOT_CONFIGURED';
-    const message = v.provider === 'gemini' ? MESSAGES.GEMINI_NOT_CONFIGURED : MESSAGES.OPENAI_NOT_CONFIGURED;
-    return errorResponse(503, code, message, ctx, v.provider);
+    const nc = notConfiguredResponse(v.provider);
+    return errorResponse(nc.status, nc.code, nc.message, ctx, v.provider);
   }
 
   const quota = guardQuota(request, env, 1);
@@ -917,7 +1355,7 @@ async function handleChat(request, env, ctx) {
     return errorResponse(result.status || 502, result.error || 'AI_ERROR', result.message || MESSAGES.AI_ERROR, ctx, v.provider);
   }
 
-  return jsonResponse(200, {
+  const payload = {
     ok: true,
     provider: result.provider,
     model: result.model,
@@ -925,12 +1363,16 @@ async function handleChat(request, env, ctx) {
     truncated: !!result.truncated,
     usage: result.usage,
     ms: ms
-  }, ctx);
+  };
+  if (result.engine) payload.engine = result.engine;
+  if (result.reasoning) { payload.reasoning = result.reasoning; payload.hasReasoning = true; }
+  if (typeof result.neurons === 'number') payload.neurons = result.neurons;
+  if (result.tier) payload.tier = result.tier;
+  return jsonResponse(200, payload, ctx);
 }
 
 /* ==========================================================================
  *  /api/council — 한 번의 호출로 회의 전체를 진행하는 선택 엔드포인트
- *  (웹 화면은 단계별 /api/chat 을 순차 호출해 말풍선을 실시간으로 채웁니다)
  * ======================================================================== */
 
 const COUNCIL_ROLES = {
@@ -945,32 +1387,50 @@ const COUNCIL_ROLES = {
       '- 전체 350~600자, 최대 8줄. 마크다운 표·코드블록·제목(#)은 쓰지 마세요.\n' +
       '- 확실하지 않은 사실(숫자·날짜·기관명·법령)은 지어내지 말고 "확인 필요"라고 표시하세요.'
   },
+  qwen: {
+    label: '절약형 모델',
+    system:
+      '당신은 한국어 \'AI 회의실\'의 위원입니다. 역할: 빠른 요약·실용 정리·핵심만 콕 짚기.\n' +
+      '- 한국어 존댓말(해요체). 핵심 결론 1문장 → "- " 목록 3~5개. 전체 300~550자.\n' +
+      '- 표·코드블록·제목(#)은 쓰지 말고, 확실하지 않은 사실은 "확인 필요"라고 표시하세요.'
+  },
+  llama: {
+    label: 'Llama 3.3 70B',
+    system:
+      '당신은 한국어 \'AI 회의실\'의 위원 "Llama 3.3 70B"(메타)입니다. 역할: 균형 잡힌 검토·대안 제시·표현 다듬기.\n' +
+      '- 한국어 존댓말(해요체). 핵심 결론 1문장 → "- " 목록 4~6개. 전체 350~600자.\n' +
+      '- 표·코드블록·제목(#)은 쓰지 말고, 확실하지 않은 사실은 "확인 필요"라고 표시하세요.'
+  },
+  deepseek: {
+    label: '심층형 추론 모델',
+    system:
+      '당신은 한국어 \'AI 회의실\'의 위원입니다. 역할: 깊은 추론·논리 검증·반대 관점과 리스크 짚기.\n' +
+      '- 한국어 존댓말(해요체). 핵심 결론 1문장 → "- " 목록 4~6개. 전체 350~600자.\n' +
+      '- 표·코드블록·제목(#)은 쓰지 말고, 확실하지 않은 사실은 "확인 필요"라고 표시하세요.'
+  },
   openai: {
     label: 'ChatGPT',
     system:
       '당신은 한국어 \'AI 회의실\'의 위원 "ChatGPT"(오픈AI)입니다.\n' +
       '역할: 논리 검토·실행안·종합 정리 — 주장의 약점과 빠진 조건을 짚고, 오늘 바로 할 수 있는 실행 순서로 바꾸는 것.\n' +
-      '말투와 형식:\n' +
-      '- 한국어 존댓말(해요체). 6070 어르신과 17살 학생도 한 번에 이해할 말로 쓰세요.\n' +
-      '- 첫 줄에 핵심 결론을 한 문장으로 쓰고, 이어서 "- " 목록으로 4~6개.\n' +
-      '- 전체 350~600자, 최대 8줄. 마크다운 표·코드블록·제목(#)은 쓰지 마세요.\n' +
+      '- 한국어 존댓말(해요체). 첫 줄에 핵심 결론을 한 문장으로, 이어서 "- " 목록 4~6개. 전체 350~600자.\n' +
       '- 비용·시간·사람·법·윤리 리스크가 보이면 분명히 지적하고, 확실하지 않은 사실은 "확인 필요"라고 표시하세요.'
   }
 };
 
-const SELF_REVIEW_SYSTEM =
-  '당신은 한국어 \'AI 회의실\'의 2라운드 검토자입니다. 지금은 ChatGPT(OpenAI)와 연결되지 않아 Gemini 가 1라운드의 "자료·구조화·확장" 관점을 벗어나 "논리 검토·반박·실행안" 관점으로 자기 답변을 다시 검토합니다.\n' +
-  '형식:\n' +
-  '- 한국어 존댓말(해요체), 전체 350~600자, "- " 목록 중심.\n' +
-  '- 1라운드에서 틀리거나 과한 주장, 빠진 조건을 지적하세요.\n' +
-  '- 반대 관점에서 가장 큰 우려 1~2개와 더 나은 대안을 쓰세요.\n' +
-  '- 오늘 바로 할 실행 순서 3개, 내 1라운드에서 고칠 점 한 줄을 꼭 넣으세요.'
+const MODERATOR_OPENING_SYSTEM =
+  '당신은 한국어 \'AI 회의실\'의 중립적인 사회자입니다. 회의 개회사로 안건을 소개하고 핵심 쟁점을 정리합니다.\n' +
+  '- 한국어 존댓말(해요체), 전체 250~400자.\n' +
+  '- "안건 요약" 1문장 → "1) 쟁점 — 확인할 질문" 형태 2~4개 → 꼭 답해야 할 질문 1~2개.\n' +
+  '- 어느 한쪽 편을 들지 말고, 사실은 지어내지 마세요.';
 
-const SYNTH_SYSTEM =
-  '당신은 한국어 \'AI 회의실\'의 정리자(의장)입니다. 위원들의 1·2라운드 토론을 공정하게 종합해 최종 회의록을 씁니다.\n' +
+const MODERATOR_FINAL_SYSTEM =
+  '당신은 한국어 \'AI 회의실\'의 중립적인 사회자(의장)입니다. 위원들의 1·2라운드 토론을 공정하게 종합해 최종 회의록을 씁니다.\n' +
   '- 한국어 존댓말(해요체). 6070 어르신과 17살 학생도 이해할 말로 쓰세요.\n' +
   '- 아래 소제목을 그대로 사용하세요: "## 최종 결론", "## 합의한 점", "## 맞선 쟁점", "## 추천 실행안", "## 확인이 필요한 것"\n' +
-  '- 전체 600~1000자. 확인되지 않은 사실은 지어내지 말고 "확인 필요"로 남기세요.'
+  '- "최종 결론"은 2~3문장, 나머지는 "- " 목록 2~5개씩. 전체 600~1000자.\n' +
+  '- 확인되지 않은 사실은 지어내지 말고 "확인 필요"로 남기세요.\n' +
+  '- 어느 한쪽 편을 들기보다, 더 나은 결론은 채택하고 약한 주장은 이유와 함께 버리세요.';
 
 function r1Prompt(provider, question) {
   const role = COUNCIL_ROLES[provider];
@@ -978,50 +1438,59 @@ function r1Prompt(provider, question) {
     '- 핵심 결론 1문장 → 근거·아이디어 4~6개 → 꼭 확인해야 할 점 1~2개.';
 }
 
-function r2Prompt(provider, question, otherProvider, otherR1) {
+function r2Prompt(provider, question, others, opening) {
   const role = COUNCIL_ROLES[provider];
-  const other = COUNCIL_ROLES[otherProvider];
-  return '[안건]\n' + question + '\n\n[상대 위원 ' + other.label + '의 1라운드 답변]\n"""\n' + otherR1 + '\n"""\n\n' +
-    '[2라운드 요청 — 교차 검증]\n당신(' + role.label + ')의 1라운드 답변을 지키거나 고치면서 위 상대 답변을 비판적으로 검토해 주세요.\n' +
-    '- 동의하고 더 보탤 점 1~2개\n- 반박하거나 주의할 점 1~2개(이유 포함)\n- 상대 답변에서 채택할 만한 좋은 점 1개\n- 내 1라운드 주장 중 고칠 점(있다면)\n전체 350~600자.';
-}
-
-function selfReviewPrompt(question, ownR1) {
-  return '[안건]\n' + question + '\n\n[당신의 1라운드 답변]\n"""\n' + ownR1 + '\n"""\n\n' +
-    '[2라운드 요청 — 자기 교차 검토]\n당신은 지금 "ChatGPT 관점(논리 검토·실행안·비판)"으로 갈아입었습니다. 1라운드 답변을 냉정하게 다시 보세요.\n' +
-    '- 틀리거나 과한 주장, 빠진 조건·리스크 1~2개\n- 반대 관점의 가장 큰 우려와 더 나은 대안\n- 오늘 바로 할 실행 순서 3개\n- 내 1라운드에서 고칠 점 한 줄\n전체 350~600자.';
-}
-
-function synthPrompt(question, entries, solo) {
   let s = '[안건]\n' + question + '\n';
+  if (opening) s += '\n[사회자 개회 정리]\n"""\n' + opening + '\n"""\n';
+  s += '\n[다른 위원들의 1라운드 답변]\n';
+  for (let i = 0; i < others.length; i++) {
+    s += '\n### ' + others[i].label + '\n"""\n' + others[i].text + '\n"""\n';
+  }
+  s += '\n[2라운드 요청 — 교차 검증]\n당신(' + role.label + ')의 1라운드 답변을 지키거나 고치면서, 위 다른 위원들의 답변을 비판적으로 검토해 주세요.\n' +
+    '- 동의하고 더 보탤 점 1~2개\n- 반박하거나 주의할 점 1~2개 (이유 포함)\n- 다른 위원 답변에서 채택할 만한 좋은 점 1개\n- 내 1라운드 주장 중 고칠 점(있다면)\n전체 350~600자.';
+  return s;
+}
+
+function finalPrompt(question, opening, entries, participantsCount) {
+  let s = '[안건]\n' + question + '\n';
+  if (opening) s += '\n[사회자 개회 정리]\n"""\n' + opening + '\n"""\n';
   for (let i = 0; i < entries.length; i++) {
     s += '\n[' + entries[i].title + ']\n"""\n' + entries[i].text + '\n"""\n';
   }
-  s += '\n[최종 정리 요청]\n' + (solo
-    ? '한 모델(Gemini)이 1라운드와 자기 교차 검토를 거쳤습니다. 두 내용을 종합해 최종 회의록을 써 주세요.'
-    : '두 AI의 1·2라운드 토론을 종합해 최종 회의록을 써 주세요.');
+  s += '\n[최종 정리 요청]\n' + (participantsCount >= 2
+    ? '위 ' + participantsCount + '개 AI의 1·2라운드 토론을 종합해 최종 회의록을 써 주세요.'
+    : '한 모델의 1라운드와 자기 교차 검토를 종합해 최종 회의록을 써 주세요.');
+  s += '\n형식: "## 최종 결론"(2~3문장) → "## 합의한 점" → "## 맞선 쟁점" → "## 추천 실행안"(우선순위 순) → "## 확인이 필요한 것".';
   return s;
 }
 
 function summarizeAnswer(res, ms) {
   if (!res.ok) {
-    return { ok: false, provider: res.provider, error: res.error || 'AI_ERROR', message: res.message || MESSAGES.AI_ERROR, ms: ms };
+    return { ok: false, provider: res.provider, engine: res.engine, error: res.error || 'AI_ERROR', message: res.message || MESSAGES.AI_ERROR, ms: ms };
   }
-  return {
+  const out = {
     ok: true,
     provider: res.provider,
+    engine: res.engine,
     model: res.model,
     text: res.text,
     truncated: !!res.truncated,
     usage: res.usage,
     ms: ms
   };
+  if (res.reasoning) out.reasoning = res.reasoning;
+  if (typeof res.neurons === 'number') out.neurons = res.neurons;
+  if (res.tier) out.tier = res.tier;
+  return out;
 }
 
-async function timedCall(env, provider, messages, system, maxTokens) {
+async function timedCall(env, provider, messages, system, maxTokens, temperature) {
   const started = Date.now();
   try {
-    const res = await callProvider(env, provider, messages, system, { temperature: LIMITS.DEFAULT_TEMPERATURE, maxTokens: maxTokens });
+    const res = await callProvider(env, provider, messages, system, {
+      temperature: typeof temperature === 'number' ? temperature : LIMITS.DEFAULT_TEMPERATURE,
+      maxTokens: maxTokens
+    });
     return summarizeAnswer(res, Date.now() - started);
   } catch (e) {
     console.error('[ai-council-api] council call error:', e && e.message ? e.message : String(e));
@@ -1042,93 +1511,81 @@ async function handleCouncil(request, env, ctx) {
   if (question.length > LIMITS.MAX_QUESTION_CHARS) return errorResponse(400, 'QUESTION_TOO_LONG', MESSAGES.QUESTION_TOO_LONG, ctx);
 
   const mode = body.mode === 'fast' ? 'fast' : 'debate';
-  const hasGemini = providerConfigured(env, 'gemini');
-  const hasOpenAI = providerConfigured(env, 'openai');
-  if (!hasGemini && !hasOpenAI) return errorResponse(503, 'NO_PROVIDER', MESSAGES.NO_PROVIDER, ctx);
+  const openingOn = body.opening !== false && mode === 'debate';
+  const available = ALL_PROVIDERS.filter(function (p) { return providerConfigured(env, p); });
+  if (!available.length) return errorResponse(503, 'NO_PROVIDER', MESSAGES.NO_PROVIDER, ctx);
 
-  // 예상 모델 호출 수: 토론(둘 다) 5회, 토론(한쪽) 3회, 빠른 비교 2회/1회
-  let cost = 1;
-  if (mode === 'debate') cost = (hasGemini && hasOpenAI) ? 5 : 3;
-  else cost = (hasGemini && hasOpenAI) ? 2 : 1;
+  let selected = [];
+  if (Array.isArray(body.participants) && body.participants.length) {
+    const seen = {};
+    body.participants.forEach(function (raw) {
+      const p = normalizeProviderName(raw);
+      if (p && p !== 'moderator' && available.indexOf(p) !== -1 && !seen[p]) { seen[p] = true; selected.push(p); }
+    });
+  }
+  if (!selected.length) selected = available.slice(0, 4);
+
+  const cost = (openingOn ? 1 : 0) + selected.length * (mode === 'debate' ? 2 : 1) + 1;
   const quota = guardQuota(request, env, cost);
   if (quota) return errorResponse(quota.status, quota.code, quota.message, ctx, null, quota.retryAfterSec ? { retryAfterSec: quota.retryAfterSec } : null);
 
   const startedAt = Date.now();
   const errors = [];
-  const configured = [];
-  if (hasGemini) configured.push('gemini');
-  if (hasOpenAI) configured.push('openai');
+  let opening = null;
 
-  // ---- 1라운드: 설정된 모델 모두 병렬 호출 ----
+  if (openingOn && moderatorConfigured(env)) {
+    const openPrompt = '[안건]\n' + question + '\n\n[개회 · 쟁점 정리 요청]\n회의를 시작하며 안건 요약, 핵심 쟁점 2~4개, 꼭 답해야 할 질문 1~2개를 250~400자로 정리해 주세요.';
+    opening = await timedCall(env, 'moderator', [{ role: 'user', content: openPrompt }], MODERATOR_OPENING_SYSTEM, 480, 0.5);
+    if (!opening.ok) errors.push({ stage: 'opening', provider: 'moderator', error: opening.error, message: opening.message });
+  }
+
+  // ---- 1라운드: 선택된 모델 모두 병렬 호출 ----
   const r1 = {};
-  const r1Jobs = configured.map(function (p) {
-    return timedCall(env, p, [{ role: 'user', content: r1Prompt(p, question) }], COUNCIL_ROLES[p].system, LIMITS.DEFAULT_MAX_TOKENS)
+  await Promise.all(selected.map(function (p) {
+    const prompt = '[안건]\n' + question + '\n' + (opening && opening.ok ? '\n[사회자 개회 정리]\n"""\n' + opening.text + '\n"""\n' : '') + '\n' + r1Prompt(p, question);
+    return timedCall(env, p, [{ role: 'user', content: prompt }], COUNCIL_ROLES[p].system, LIMITS.DEFAULT_MAX_TOKENS, 0.7)
       .then(function (ans) { r1[p] = ans; });
-  });
-  await Promise.all(r1Jobs);
-  configured.forEach(function (p) {
+  }));
+  selected.forEach(function (p) {
     if (r1[p] && !r1[p].ok) errors.push({ stage: 'round1', provider: p, error: r1[p].error, message: r1[p].message });
   });
 
-  const r1Ok = configured.filter(function (p) { return r1[p] && r1[p].ok; });
-  const round1 = { round: 1, title: '1라운드 · 각자 답변', answers: r1 };
-  const rounds = [round1];
+  const r1Ok = selected.filter(function (p) { return r1[p] && r1[p].ok; });
+  const rounds = [{ round: 1, title: '1라운드 · 각자 답변', answers: r1 }];
   let final = null;
-  let modeDetail = r1Ok.length >= 2 ? 'duo' : (r1Ok.length === 1 ? 'solo' : 'none');
 
   if (mode === 'debate' && r1Ok.length > 0) {
     const r2 = {};
-    if (r1Ok.length >= 2) {
-      const jobs = r1Ok.map(function (p) {
-        const other = r1Ok.filter(function (q) { return q !== p; })[0];
-        const msgs = [
-          { role: 'user', content: r1Prompt(p, question) },
-          { role: 'assistant', content: r1[p].text },
-          { role: 'user', content: r2Prompt(p, question, other, r1[other].text) }
-        ];
-        return timedCall(env, p, msgs, COUNCIL_ROLES[p].system, LIMITS.DEFAULT_MAX_TOKENS)
-          .then(function (ans) { r2[p] = ans; });
+    await Promise.all(r1Ok.map(function (p) {
+      const others = r1Ok.filter(function (q) { return q !== p; }).map(function (q) {
+        return { label: COUNCIL_ROLES[q].label, text: r1[q].text };
       });
-      await Promise.all(jobs);
-    } else {
-      const p = r1Ok[0];
-      const isGeminiSolo = p === 'gemini';
-      const msgs = [
-        { role: 'user', content: r1Prompt(p, question) },
-        { role: 'assistant', content: r1[p].text },
-        { role: 'user', content: isGeminiSolo ? selfReviewPrompt(question, r1[p].text) : '[안건]\n' + question + '\n\n[2라운드 요청 — 자기 교차 검토]\n상대 위원이 없어 당신이 스스로를 비판적으로 검토합니다. 틀린 점·빠진 점·반대 관점·실행 순서·고칠 점을 350~600자로 쓰세요.' }
-      ];
-      const sys = isGeminiSolo ? SELF_REVIEW_SYSTEM : COUNCIL_ROLES[p].system;
-      r2[p] = await timedCall(env, p, msgs, sys, LIMITS.DEFAULT_MAX_TOKENS);
-    }
-    configured.forEach(function (p) {
+      let prompt;
+      if (!others.length) {
+        prompt = '[안건]\n' + question + '\n\n[당신의 1라운드 답변]\n"""\n' + r1[p].text + '\n"""\n\n[2라운드 요청 — 자기 교차 검토]\n상대 위원이 없어 당신이 스스로를 비판적으로 검토합니다. 틀린 점·빠진 조건·반대 관점·실행 순서·고칠 점을 350~600자로 쓰세요.';
+      } else {
+        const history = [{ role: 'user', content: r1Prompt(p, question) }, { role: 'assistant', content: r1[p].text }, { role: 'user', content: r2Prompt(p, question, others, opening && opening.ok ? opening.text : '') }];
+        prompt = null;
+        return timedCall(env, p, history, COUNCIL_ROLES[p].system, LIMITS.DEFAULT_MAX_TOKENS, 0.7).then(function (ans) { r2[p] = ans; });
+      }
+      return timedCall(env, p, [{ role: 'user', content: prompt }], COUNCIL_ROLES[p].system, LIMITS.DEFAULT_MAX_TOKENS, 0.7)
+        .then(function (ans) { r2[p] = ans; });
+    }));
+    r1Ok.forEach(function (p) {
       if (r2[p] && !r2[p].ok) errors.push({ stage: 'round2', provider: p, error: r2[p].error, message: r2[p].message });
     });
-    rounds.push({ round: 2, title: modeDetail === 'duo' ? '2라운드 · 교차 검증' : '2라운드 · 자기 교차 검토', answers: r2 });
+    rounds.push({ round: 2, title: r1Ok.length >= 2 ? '2라운드 · 교차 검증' : '2라운드 · 자기 교차 검토', answers: r2 });
 
-    const r2Ok = Object.keys(r2).filter(function (p) { return r2[p] && r2[p].ok; });
-    if (r2Ok.length > 0) {
-      // 정리자: ChatGPT 우선, 실패·미설정이면 Gemini
-      const synthOrder = [];
-      if (r1Ok.indexOf('openai') !== -1) synthOrder.push('openai');
-      if (r1Ok.indexOf('gemini') !== -1) synthOrder.push('gemini');
+    const r2Ok = r1Ok.filter(function (p) { return r2[p] && r2[p].ok; });
+    if (r2Ok.length && moderatorConfigured(env)) {
       const entries = [];
       r1Ok.forEach(function (p) { entries.push({ title: COUNCIL_ROLES[p].label + ' 1라운드', text: r1[p].text }); });
       r2Ok.forEach(function (p) {
-        const solo = modeDetail !== 'duo';
-        entries.push({ title: COUNCIL_ROLES[p].label + (solo ? ' 2라운드(자기 교차 검토)' : ' 2라운드(교차 검증)'), text: r2[p].text });
+        entries.push({ title: COUNCIL_ROLES[p].label + (r1Ok.length >= 2 ? ' 2라운드(교차 검증)' : ' 2라운드(자기 교차 검토)'), text: r2[p].text });
       });
-      const prompt = synthPrompt(question, entries, modeDetail !== 'duo');
-      for (let i = 0; i < synthOrder.length; i++) {
-        const sp = synthOrder[i];
-        const ans = await timedCall(env, sp, [{ role: 'user', content: prompt }], SYNTH_SYSTEM, 1200);
-        if (ans.ok) {
-          ans.synthesizer = sp;
-          final = ans;
-          break;
-        }
-        errors.push({ stage: 'final', provider: sp, error: ans.error, message: ans.message });
-      }
+      const ans = await timedCall(env, 'moderator', [{ role: 'user', content: finalPrompt(question, opening && opening.ok ? opening.text : '', entries, r1Ok.length) }], MODERATOR_FINAL_SYSTEM, 1000, 0.5);
+      if (ans.ok) final = ans;
+      else errors.push({ stage: 'final', provider: 'moderator', error: ans.error, message: ans.message });
     }
   }
 
@@ -1136,8 +1593,8 @@ async function handleCouncil(request, env, ctx) {
     ok: true,
     question: question,
     mode: mode,
-    modeDetail: modeDetail,
-    participants: configured,
+    participants: selected,
+    opening: opening,
     rounds: rounds,
     final: final,
     errors: errors,
@@ -1150,21 +1607,47 @@ async function handleCouncil(request, env, ctx) {
  * ======================================================================== */
 
 function healthPayload(env) {
+  const aiBound = isAiBound(env);
   const models = {
     gemini: providerConfigured(env, 'gemini'),
+    llama: aiBound,
+    deepseek: aiBound,
+    qwen: aiBound,
     openai: providerConfigured(env, 'openai')
   };
   const gCandidates = geminiModelCandidates(env);
+  const modOrder = moderatorEngineOrder(env);
+  const modelNames = {
+    gemini: gCandidates[0] || DEFAULTS.GEMINI_MODEL,
+    llama: workersAiCandidates(env, 'llama')[0] || DEFAULTS.LLAMA_MODEL,
+    deepseek: workersAiCandidates(env, 'deepseek')[0] || DEFAULTS.DEEPSEEK_MODEL,
+    qwen: workersAiCandidates(env, 'qwen')[0] || DEFAULTS.QWEN_MODEL,
+    openai: normalizeText(env && env.OPENAI_MODEL) || DEFAULTS.OPENAI_MODEL,
+    moderator: ''
+  };
+  if (modOrder.length) modelNames.moderator = modelNames[modOrder[0]] || '';
   return {
     ok: true,
     service: 'ai-council-api',
-    version: '1.0.0',
+    version: '2.0.0',
     models: models,
-    passcodeRequired: !!(env && normalizeText(env.ACCESS_PASSCODE)),
-    modelNames: {
-      gemini: gCandidates[0] || DEFAULTS.GEMINI_MODEL,
-      openai: normalizeText(env && env.OPENAI_MODEL) || DEFAULTS.OPENAI_MODEL
+    moderator: true,
+    moderatorReady: moderatorConfigured(env),
+    moderatorEngine: modOrder[0] || '',
+    modelNames: modelNames,
+    modelFallbacks: {
+      gemini: gCandidates,
+      llama: workersAiCandidates(env, 'llama'),
+      deepseek: workersAiCandidates(env, 'deepseek'),
+      qwen: workersAiCandidates(env, 'qwen')
     },
+    tiers: { gemini: 'free', qwen: 'saving', llama: 'balanced', deepseek: 'deep', openai: 'paid' },
+    workersAi: {
+      bound: aiBound,
+      freeNeuronsPerDay: DEFAULTS.WORKERS_AI_FREE_NEURONS_PER_DAY,
+      resetNote: '무료 10,000 뉴런은 매일 UTC 00:00 (한국 시간 09:00)에 초기화됩니다.'
+    },
+    passcodeRequired: !!(env && normalizeText(env.ACCESS_PASSCODE)),
     auth: {
       supabase: supabaseConfigured(env),
       passcode: !!(env && normalizeText(env.ACCESS_PASSCODE)),
@@ -1226,6 +1709,7 @@ async function route(request, env) {
     return jsonResponse(200, {
       ok: true,
       service: 'ai-council-api',
+      version: '2.0.0',
       endpoints: {
         health: 'GET /health',
         me: 'GET /api/me',

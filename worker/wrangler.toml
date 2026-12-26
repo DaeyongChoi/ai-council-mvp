@@ -1,20 +1,21 @@
 # ============================================================================
-#  AI 회의실 MVP — Cloudflare Worker 설정 (ai-council-api)
+#  AI 회의실 v2.0 — Cloudflare Worker 설정 (ai-council-api)
 # ----------------------------------------------------------------------------
 #  배포
-#    Dashboard : Workers & Pages → Create Worker → 이름 "ai-council-api" → worker.js 붙여넣기 → Deploy
 #    CLI       : npm install -g wrangler && wrangler login && cd worker && wrangler deploy
+#    Dashboard : Workers & Pages → ai-council-api → Edit code → worker.js 붙여넣기 → Deploy
 #
 #  Secret 등록 (Dashboard → 해당 Worker → Settings → Variables and Secrets, 또는 CLI)
-#    wrangler secret put GEMINI_API_KEY
-#    wrangler secret put OPENAI_API_KEY          ← 나중에 충전 후 추가 (없어도 Gemini 단독으로 동작)
-#    wrangler secret put SUPABASE_URL            ← 로그인 검증용 (공개 값이지만 Secret 으로 둬도 됨)
+#    wrangler secret put GEMINI_API_KEY          ← Gemini 무료 등급 (사회자 기본 엔진)
+#    wrangler secret put OPENAI_API_KEY          ← 나중에 충전 후 추가 (없어도 정상 동작)
+#    wrangler secret put SUPABASE_URL            ← 로그인 검증용
 #    wrangler secret put SUPABASE_ANON_KEY
 #    wrangler secret put ALLOWED_EMAILS          ← 허용할 Google 이메일 (쉼표 구분, 소문자)
 #    wrangler secret put ALLOWED_PROVIDER_IDS    ← 허용할 카카오 provider 사용자 ID (쉼표 구분)
 #    wrangler secret put ACCESS_PASSCODE         ← (선택) 비밀번호 보조 수단
 #
 #  ※ 실제 이메일·카카오 ID·비밀번호는 이 파일(GitHub 공개 저장소)에 적지 않습니다.
+#  ※ Workers AI 는 아래 [ai] 바인딩만으로 동작하며, 하루 10,000 Neurons 까지 무료입니다.
 # ============================================================================
 
 name = "ai-council-api"
@@ -22,14 +23,37 @@ main = "worker.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
 
+# ★ Workers AI 바인딩 (env.AI.run) — 무료 10,000 Neurons/일
+[ai]
+binding = "AI"
+
 [vars]
 # Gemini 모델 (env GEMINI_MODEL 로 오버라이드 가능)
 GEMINI_MODEL = "gemini-2.5-flash"
 # 앞 모델이 이 프로젝트에서 제공되지 않거나(404) 할당량이 찼을 때(429) 자동으로 시도할 모델
 GEMINI_FALLBACK_MODELS = "gemini-flash-latest,gemini-3.5-flash-lite"
 
+# Workers AI — Llama 3.3 70B (균형형)
+LLAMA_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+LLAMA_FALLBACK_MODELS = "@cf/meta/llama-4-scout-17b-16e-instruct,@cf/qwen/qwen3.8-27b"
+
+# Workers AI — DeepSeek R1 32B 자리(심층형 추론)
+#   ※ @cf/deepseek-ai/deepseek-r1-distill-qwen-32b 는 2026-11-20 카탈로그 종료(HTTP 410)
+#   ※ DeepSeek V4.1 Flash 는 Workers Paid 전용(HTTP 403) → 무료 추론 모델 GPT-OSS 120B 로 연결
+DEEPSEEK_MODEL = "@cf/openai/gpt-oss-120b"
+DEEPSEEK_FALLBACK_MODELS = "@cf/openai/gpt-oss-20b,@cf/qwen/qwen3.8-27b"
+
+# Workers AI — Qwen 3 30B 자리(초절약형)
+#   ※ @cf/qwen/qwen3-30b-a3b-fp8 는 2026-11-20 카탈로그 종료(HTTP 410)
+#   ※ 같은 가격대의 초절약 다국어 모델 GLM 4.7 Flash 로 연결 (사고 토큰 끄고 사용)
+QWEN_MODEL = "@cf/zai-org/glm-4.7-flash"
+QWEN_FALLBACK_MODELS = "@cf/google/gemma-4-26b-a4b-it,@cf/qwen/qwen3.8-27b"
+
 # OpenAI(ChatGPT) 모델 (env OPENAI_MODEL 로 오버라이드 가능)
 OPENAI_MODEL = "gpt-4o-mini"
+
+# 사회자 기본 엔진 (비우면 gemini → llama → qwen → deepseek → openai 순 자동 선택)
+MODERATOR_ENGINE = "gemini"
 
 # 브라우저에서 호출을 허용할 출처 (CORS, 쉼표 구분). localhost / 127.0.0.1 은 항상 허용.
 ALLOWED_ORIGIN = "https://daeyongchoi.github.io"

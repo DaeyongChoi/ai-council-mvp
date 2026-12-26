@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#F4F1EA" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0E141C" media="(prefers-color-scheme: dark)">
-<meta name="description" content="Gemini와 ChatGPT가 각자 답하고, 서로 검토한 뒤, 최종 회의록으로 정리하는 AI 회의실 MVP">
+<meta name="description" content="Gemini·Llama·GLM·GPT-OSS 무료 4모델이 각자 답하고, 서로 검토한 뒤, 독립된 사회자 AI가 최종 회의록으로 정리하는 0원 AI 회의실 v2">
 <meta name="robots" content="noindex">
-<title>AI 회의실 · Gemini × ChatGPT</title>
+<title>AI 회의실 v2 · 4모델 × 사회자 × Q&amp;A</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231B2430'/%3E%3Ccircle cx='25' cy='32' r='13' fill='%234C6EF5'/%3E%3Ccircle cx='39' cy='32' r='13' fill='%2310A37F' fill-opacity='.88'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -28,9 +28,9 @@
           <circle cx="20" cy="20" r="2.6" fill="#FFE8A3"/>
         </svg>
       </span>
-      <p class="eyebrow">AI 회의실 <span>MVP</span></p>
-      <h1 id="auth-title">두 AI가 토론하는<br>나만의 회의실</h1>
-      <p class="auth-sub">Gemini는 자료와 아이디어를, ChatGPT는 논리와 실행안을 맡습니다.</p>
+      <p class="eyebrow">AI 회의실 <span>v2.0</span></p>
+      <h1 id="auth-title">4개의 무료 AI가 토론하는<br>나만의 회의실</h1>
+      <p class="auth-sub">Gemini·Llama·GLM·GPT-OSS 중 원하는 모델을 고르면, 독립된 사회자 AI가 회의를 열고 정리합니다. 끝난 뒤에도 Q&amp;A와 내 의견으로 이어서 대화할 수 있어요.</p>
     </div>
 
     <div id="auth-loading" class="auth-block auth-loading" role="status">
@@ -71,7 +71,7 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-3.6 8-10V5l-8-3-8 3v7c0 6.4 8 10 8 10Z"/><path d="M15 9l-6 6"/><path d="M9 9l6 6"/></svg>
       </span>
       <h2>허용되지 않은 계정이에요</h2>
-      <p class="denied-desc">이 MVP는 허용된 관리자 계정만 이용할 수 있습니다.</p>
+      <p class="denied-desc">이 회의실은 허용된 관리자 계정만 이용할 수 있습니다.</p>
       <p class="denied-account">지금 로그인한 계정: <strong id="denied-account-value">-</strong></p>
       <div class="btn-stack">
         <button type="button" id="btn-denied-switch" class="btn-primary">다른 계정으로 로그인</button>
@@ -104,8 +104,8 @@
           </svg>
         </span>
         <div class="brand-text">
-          <h1>AI 회의실</h1>
-          <p>Gemini × ChatGPT</p>
+          <h1>AI 회의실 <span class="brand-ver">v2</span></h1>
+          <p>4모델 × 사회자 × Q&amp;A · 0원</p>
         </div>
       </div>
       <div class="topbar-actions">
@@ -115,6 +115,9 @@
     <div class="topbar-meta">
       <div class="status-pills" id="status-pills" aria-label="서버 연결 상태">
         <span class="pill" id="pill-gemini" data-state="checking"><span class="dot" aria-hidden="true"></span><span class="pill-text">Gemini 확인 중…</span></span>
+        <span class="pill" id="pill-qwen" data-state="checking"><span class="dot" aria-hidden="true"></span><span class="pill-text">절약 모델 확인 중…</span></span>
+        <span class="pill" id="pill-llama" data-state="checking"><span class="dot" aria-hidden="true"></span><span class="pill-text">Llama 확인 중…</span></span>
+        <span class="pill" id="pill-deepseek" data-state="checking"><span class="dot" aria-hidden="true"></span><span class="pill-text">심층 모델 확인 중…</span></span>
         <span class="pill" id="pill-openai" data-state="checking"><span class="dot" aria-hidden="true"></span><span class="pill-text">ChatGPT 확인 중…</span></span>
       </div>
       <div class="user-chip" id="user-chip" hidden>
@@ -142,7 +145,7 @@
     <section class="card setup-card" aria-labelledby="setup-title">
       <div class="setup-head">
         <h2 id="setup-title">오늘의 안건</h2>
-        <p>안건을 적으면 두 AI가 나눠 맡고, 서로 검토한 뒤, 회의록으로 정리합니다.</p>
+        <p>안건을 적고 참여할 AI를 고르면, 사회자가 회의를 열고 각 AI가 답한 뒤 서로 검토하고 최종 회의록으로 정리합니다.</p>
       </div>
 
       <label class="sr-only" for="question-input">회의 안건</label>
@@ -154,25 +157,24 @@
         <button type="button" class="chip" data-chip="2"><span class="chip-no" aria-hidden="true">3</span><span class="chip-text">김대중 정신, 17살 눈높이 숏폼 아이디어</span></button>
       </div>
 
-      <fieldset class="mode-fieldset">
-        <legend>진행 방식</legend>
-        <div class="mode-options">
-          <label class="mode-option">
-            <input type="radio" name="mode" value="debate" checked>
-            <span class="mode-body">
-              <span class="mode-title">2라운드 · 교차 검증</span>
-              <span class="mode-desc" id="mode-debate-desc">각자 답변 → 서로 반박·보완 → 최종 종합 (기본)</span>
-            </span>
-          </label>
-          <label class="mode-option">
-            <input type="radio" name="mode" value="fast">
-            <span class="mode-body">
-              <span class="mode-title">1라운드만 · 빠른 비교</span>
-              <span class="mode-desc">각자 답변만 받아 나란히 비교</span>
-            </span>
-          </label>
-        </div>
+      <!-- 참여 AI 선택 -->
+      <fieldset class="model-fieldset">
+        <legend>참여 AI 선택 <span class="legend-note">1~4개 · 기본 추천 Gemini + Qwen + Llama</span></legend>
+        <div class="model-options" id="model-options" role="group" aria-label="참여 AI 선택"></div>
+        <p class="model-note" id="model-note">무료 모델만으로 회의를 열어요. Workers AI 는 하루 10,000 뉴런까지 무료이며, 심층형(추론) 모델은 사고 토큰 때문에 뉴런을 더 써요.</p>
       </fieldset>
+
+      <!-- 사회자 -->
+      <div class="moderator-panel" id="moderator-panel">
+        <div class="moderator-head">
+          <span class="avatar moderator-avatar" aria-hidden="true">사</span>
+          <div class="moderator-text">
+            <strong>사회자 AI <span class="moderator-badge">독립 역할</span></strong>
+            <p id="moderator-desc">중립 진행자 — 개회·쟁점 정리와 최종 결론을 맡아요. 엔진: Gemini (무료 등급, Workers AI 뉴런 0)</p>
+          </div>
+        </div>
+        <label class="check-row moderator-toggle"><input type="checkbox" id="opening-toggle" checked><span>사회자 개회·쟁점 정리 포함 (경량 · 약 300~450자)</span></label>
+      </div>
 
       <div class="setup-actions">
         <button type="button" id="btn-start" class="btn-primary" disabled>
@@ -186,10 +188,11 @@
     <!-- 진행 안내 (회의 시작 전에만) -->
     <section class="card how-card" id="how-card" aria-labelledby="how-title">
       <h2 id="how-title">이렇게 진행돼요</h2>
-      <ol class="how-list">
-        <li><span class="how-no">1</span><div><strong>1라운드 · 각자 답변</strong><p>Gemini는 자료·구조화·아이디어 확장을, ChatGPT는 논리 검토·실행안을 맡아 동시에 답합니다.</p></div></li>
-        <li><span class="how-no">2</span><div><strong>2라운드 · 교차 검증</strong><p>서로의 답을 읽고 동의·반박·보완할 점을 짚습니다. 한 모델만 연결돼 있으면 스스로 다른 관점으로 검토합니다.</p></div></li>
-        <li><span class="how-no">3</span><div><strong>최종 종합 결론</strong><p>합의점·쟁점·추천 실행안·확인 필요 사항을 하나의 회의록으로 정리하고, 복사·저장할 수 있습니다.</p></div></li>
+      <ol class="how-list how-list-4">
+        <li><span class="how-no">1</span><div><strong>사회자 개회 · 쟁점 정리</strong><p>독립된 사회자 AI가 안건을 소개하고 오늘 꼭 답해야 할 쟁점과 질문을 정리합니다.</p></div></li>
+        <li><span class="how-no">2</span><div><strong>1라운드 · 각자 답변</strong><p>선택한 AI들이 각자의 역할(자료·실용·균형·심층 추론)로 동시에 답합니다.</p></div></li>
+        <li><span class="how-no">3</span><div><strong>2라운드 · 교차 검증</strong><p>다른 AI들의 1라운드 답을 읽고 동의·반박·보완할 점을 짚습니다. 혼자면 스스로 다른 관점으로 검토합니다.</p></div></li>
+        <li><span class="how-no">4</span><div><strong>사회자 최종 결론 · Q&amp;A</strong><p>사회자가 회의록을 정리하고, 끝난 뒤에도 추가 질문과 <b>내 의견(사람)</b>을 이어서 나눌 수 있습니다.</p></div></li>
       </ol>
     </section>
 
@@ -202,13 +205,24 @@
         </div>
         <p id="meeting-question" class="meeting-question"></p>
         <ol class="steps" id="steps" aria-label="회의 단계">
-          <li class="step" id="step-r1" data-state="waiting"><span class="step-icon" aria-hidden="true">1</span><span class="step-name" id="step-r1-name">1라운드 · 각자 답변</span></li>
-          <li class="step" id="step-r2" data-state="waiting"><span class="step-icon" aria-hidden="true">2</span><span class="step-name" id="step-r2-name">2라운드 · 교차 검증</span></li>
-          <li class="step" id="step-final" data-state="waiting"><span class="step-icon" aria-hidden="true">3</span><span class="step-name" id="step-final-name">최종 종합</span></li>
+          <li class="step" id="step-open" data-num="1" data-state="waiting"><span class="step-icon" aria-hidden="true">1</span><span class="step-name" id="step-open-name">사회자 개회</span></li>
+          <li class="step" id="step-r1" data-num="2" data-state="waiting"><span class="step-icon" aria-hidden="true">2</span><span class="step-name" id="step-r1-name">1라운드 · 각자 답변</span></li>
+          <li class="step" id="step-r2" data-num="3" data-state="waiting"><span class="step-icon" aria-hidden="true">3</span><span class="step-name" id="step-r2-name">2라운드 · 교차 검증</span></li>
+          <li class="step" id="step-final" data-num="4" data-state="waiting"><span class="step-icon" aria-hidden="true">4</span><span class="step-name" id="step-final-name">사회자 최종 결론</span></li>
         </ol>
+        <p class="meeting-neurons" id="meeting-neurons" hidden></p>
       </div>
 
-      <section class="round" id="round1" aria-labelledby="round1-title">
+      <section class="round" id="round-open" aria-labelledby="open-title" hidden>
+        <div class="round-head">
+          <span class="round-no round-no-host" aria-hidden="true">사</span>
+          <h3 id="open-title">개회 · 쟁점 정리</h3>
+          <span class="round-note">사회자가 오늘의 쟁점을 정리합니다</span>
+        </div>
+        <div class="final-grid" id="open-grid"></div>
+      </section>
+
+      <section class="round" id="round1" aria-labelledby="round1-title" hidden>
         <div class="round-head">
           <span class="round-no" aria-hidden="true">1</span>
           <h3 id="round1-title">1라운드 · 각자 답변</h3>
@@ -221,7 +235,7 @@
         <div class="round-head">
           <span class="round-no" aria-hidden="true">2</span>
           <h3 id="round2-title">2라운드 · 교차 검증</h3>
-          <span class="round-note" id="round2-note">상대 답변을 읽고 반박·보완합니다</span>
+          <span class="round-note" id="round2-note">다른 AI들의 답변을 읽고 반박·보완합니다</span>
         </div>
         <div class="seat-grid" id="round2-grid"></div>
       </section>
@@ -229,14 +243,33 @@
       <section class="round" id="round-final" aria-labelledby="final-title" hidden>
         <div class="round-head">
           <span class="round-no round-no-gold" aria-hidden="true">✓</span>
-          <h3 id="final-title">최종 종합 결론</h3>
+          <h3 id="final-title">최종 결론</h3>
           <span class="round-note" id="final-note"></span>
         </div>
         <div id="final-grid" class="final-grid"></div>
       </section>
 
+      <!-- 실시간 Q&A + 내 의견(사람) -->
+      <section class="card qa-card" id="qa-card" aria-labelledby="qa-title" hidden>
+        <div class="qa-head">
+          <h3 id="qa-title">회의 결과에 더 묻기 · 내 의견</h3>
+          <p>안건·1·2라운드·최종 결론·앞선 Q&amp;A를 그대로 기억한 채 이어서 답해요. <b>내 의견</b>은 사람 발언으로 회의록에 남고, 이후 모든 AI 답변과 재정리에 반영됩니다.</p>
+        </div>
+        <div class="qa-targets" id="qa-targets" role="group" aria-label="질문 대상"></div>
+        <div class="qa-form">
+          <label class="sr-only" for="qa-input">추가 질문 또는 내 의견</label>
+          <textarea id="qa-input" rows="2" maxlength="1000" placeholder="예) 사회자, 2라운드에서 갈린 쟁점만 다시 정리해 주세요." autocomplete="off"></textarea>
+          <div class="qa-form-actions">
+            <span class="qa-hint" id="qa-hint">대상을 고르고 질문을 입력하세요 · Ctrl+Enter로 전송</span>
+            <button type="button" id="btn-qa-send" class="btn-primary btn-compact">질문 보내기</button>
+          </div>
+        </div>
+        <div class="qa-list" id="qa-list" aria-live="polite"></div>
+      </section>
+
       <div class="card export-bar" id="export-bar" hidden>
         <h3>회의록 내보내기</h3>
+        <p class="export-note" id="export-note" hidden></p>
         <div class="export-actions">
           <button type="button" id="btn-copy-all" class="btn-secondary">전체 복사</button>
           <button type="button" id="btn-download-md" class="btn-secondary">.md 저장</button>
@@ -249,7 +282,7 @@
   </main>
 
   <footer class="site-foot">
-    <p>AI 회의실 MVP · API 키는 Cloudflare Worker에만 보관되며 이 화면에는 전달되지 않습니다.</p>
+    <p>AI 회의실 v2.0 · 0원 무료 4모델 + 독립 사회자 + 실시간 Q&amp;A · API 키는 Cloudflare Worker에만 보관되며 이 화면에는 전달되지 않습니다.</p>
     <p><a href="https://github.com/DaeyongChoi/ai-council-mvp" target="_blank" rel="noopener noreferrer">소스 코드 · README</a></p>
   </footer>
 </div>
