@@ -478,6 +478,20 @@
     authState.lastToken = session.access_token;
     authState.session = session;
     authState.user = mapUser(session.user);
+    // 진단용 기록 (토큰 값은 절대 저장하지 않음): 로그인 확인 실패 시 원인 코드만 남깁니다.
+    var diag = {
+      hasToken: !!(session && session.access_token),
+      tokenLen: session && session.access_token ? session.access_token.length : 0,
+      email: session && session.user ? (session.user.email || '') : '',
+      provider: session && session.user && session.user.app_metadata ? (session.user.app_metadata.provider || '') : '',
+      at: new Date().toISOString()
+    };
+    function saveDiag(extra) {
+      try {
+        var out = Object.assign({}, diag, extra || {});
+        sessionStorage.setItem('ai_council_last_me', JSON.stringify(out));
+      } catch (e) { /* 무시 */ }
+    }
     try {
       if (!API_BASE) {
         authState.mode = 'supabase';
@@ -485,6 +499,7 @@
         return;
       }
       var res = await apiCall('/api/me', { method: 'GET', retryOnAuth: true });
+      saveDiag({ meOk: !!res.ok, meStatus: res.status || 0, meCode: res.code || '', meMethod: res.data && res.data.method ? res.data.method : '' });
       if (res.ok) {
         authState.mode = 'supabase';
         if (res.data && res.data.user) authState.user = mergeUser(authState.user, res.data.user);
