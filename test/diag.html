@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>AI 회의실 로그인 진단 (개발용)</title>
+<style>body{font-family:system-ui,sans-serif;padding:20px;max-width:760px;margin:0 auto}pre{white-space:pre-wrap;word-break:break-all;background:#f3f3f3;padding:12px;border-radius:10px}button{height:48px;padding:0 18px;font-size:16px}</style>
+</head>
+<body>
+<h1>로그인 진단 (개발용)</h1>
+<button id="b" type="button">Google 로그인</button>
+<pre id="out">...</pre>
+<script type="module">
+const SB_URL = 'https://uzpqqgdawihgiqwpvndt.supabase.co';
+const SB_KEY = 'sb_publishable_S-E5XhAkxjXIgSfyKI5XLw_yS7j9G4-';
+const WORKER = 'https://ai-council-api.cdaeyong.workers.dev';
+const out = (o) => { document.getElementById('out').textContent = JSON.stringify(o, null, 2); };
+try {
+  const mod = await import('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm');
+  const client = mod.createClient(SB_URL, SB_KEY, { auth: { flowType: 'pkce', persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, storageKey: 'ai_council_diag_auth_v1' } });
+  document.getElementById('b').onclick = () => client.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: location.origin + location.pathname, scopes: 'email profile' } });
+  const res = await client.auth.getSession();
+  const s = res && res.data ? res.data.session : null;
+  if (!s) { out({ step: 'getSession', hasSession: false, error: res && res.error ? res.error.message : null, href: location.href.replace(/code=[^&]+/, 'code=<redacted>') }); }
+  else {
+    const tok = s.access_token;
+    const r1 = await fetch(SB_URL + '/auth/v1/user', { headers: { apikey: SB_KEY, Authorization: 'Bearer ' + tok } });
+    const t1 = await r1.text();
+    const r2 = await fetch(WORKER + '/api/me', { headers: { Authorization: 'Bearer ' + tok } });
+    const t2 = await r2.text();
+    const r3 = await fetch(WORKER + '/api/me', { method: 'GET', headers: { Origin: location.origin, Authorization: 'Bearer ' + tok } }).catch(e => ({ status: 'err:' + e.message, text: async () => '' }));
+    const t3 = await r3.text();
+    out({
+      step: 'calls',
+      email: s.user && s.user.email,
+      provider: s.user && s.user.app_metadata && s.user.app_metadata.provider,
+      identities: (s.user && s.user.identities || []).map(i => ({ provider: i.provider, idTail: String(i.id || '').slice(-4), identityIdTail: String(i.identity_id || '').slice(-4) })),
+      tokenSegments: tok.split('.').length,
+      supabaseUserStatus: r1.status, supabaseUserBody: t1.slice(0, 400),
+      workerMeStatus: r2.status, workerMeBody: t2.slice(0, 400),
+      workerMeWithOriginStatus: r3.status, workerMeWithOriginBody: t3.slice(0, 400)
+    });
+  }
+} catch (e) {
+  out({ fatal: String(e && e.stack || e) });
+}
+</script>
+</body>
+</html>
