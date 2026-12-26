@@ -79,17 +79,31 @@ ai-council-mvp/
 
 ---
 
-## 3. 배포 순서 (이미 되어 있는 것 / 남은 것)
+## 3. 배포 현황과 설정
 
-### ✅ 이미 되어 있음
-- GitHub Public 저장소 + **GitHub Pages** (`main` 브랜치 루트, `https://daeyongchoi.github.io/ai-council-mvp/`)
-- `config.js` 에 Worker 예정 주소와 Supabase 공개(publishable) 키 입력 완료
-- Worker 코드·설정·문서 완성
+### ✅ 라이브 (2026-12-27 확인)
+- **GitHub Public 저장소 + GitHub Pages**: <https://daeyongchoi.github.io/ai-council-mvp/> (`main` 루트, HTTPS 강제)
+- **Cloudflare Worker `ai-council-api`**: <https://ai-council-api.cdaeyong.workers.dev>
+  - Secret 등록됨: `GEMINI_API_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `ALLOWED_EMAILS`, `ALLOWED_PROVIDER_IDS`
+  - `/health` 확인 결과: `"models": { "gemini": true, "openai": false }`, `"auth": { "supabase": true, "passcode": false, "allowlist": true }`
+- **Supabase Redirect URL**: `https://daeyongchoi.github.io/ai-council-mvp/` 추가됨
+- **허용 계정**: 이 MVP의 주인 계정(Google 이메일 1개 + 카카오 provider 사용자 ID 1개)만 통과하도록 Worker 환경변수로 설정됨
+  — 값은 공개 저장소에 적지 않습니다.
+- **라이브 검증 완료**: Google 로그인 → 우리 페이지 복귀 → `/api/me` 허용 계정 통과 → **Gemini 실호출**
+  (1라운드 → 자기 교차 검토 → 최종 종합 3회, 실제 한국어 답변·모델명·토큰·시간 표시, `.md` 저장) → 로그아웃
 
-### ⬜ 남은 것 ① — Cloudflare Worker 배포 + Secret 등록
-1. Cloudflare 대시보드 → **Workers & Pages → Create Worker** → 이름 **`ai-council-api`** → `worker/worker.js` 붙여넣기 → Deploy
-   (또는 `cd worker && wrangler deploy`)
-2. **Settings → Variables and Secrets** 에 등록:
+### ⬜ 나중에 — OpenAI(ChatGPT) 연결
+OpenAI Platform 에서 크레딧 충전 → API 키 발급 → Worker Secret 에 **`OPENAI_API_KEY` 하나만** 추가 → Deploy.
+끝. 화면 상단 배지가 “ChatGPT 키 대기 중” → “ChatGPT 연결됨” 으로 바뀌고, 그때부터 2개 모델 교차 토론이 자동으로 켜집니다(코드 수정 0줄).
+그 전까지는 **Gemini 단독 모드**(Gemini가 1라운드 답을 스스로 비판·보완하는 자기 교차 검토)로 정상 동작합니다.
+
+### ⬜ 선택 — 접속 비밀번호 보조 수단
+Worker Secret 에 `ACCESS_PASSCODE` 를 추가하면 로그인 화면의 **“접속 비밀번호로 들어가기”** 로도 입장할 수 있습니다(기본은 소셜 로그인).
+비우면 비밀번호 방식은 꺼집니다.
+
+### 처음부터 다시 배포해야 할 때 (참고)
+1. **Worker**: Cloudflare 대시보드 → Workers & Pages → Create Worker → 이름 `ai-council-api` → `worker/worker.js` 붙여넣기 → Deploy (또는 `cd worker && wrangler deploy`)
+2. **Secret**: `GEMINI_API_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `ALLOWED_EMAILS`, `ALLOWED_PROVIDER_IDS` (+나중에 `OPENAI_API_KEY`, 선택 `ACCESS_PASSCODE`)
 
    | 이름 | 종류 | 값 예시 |
    |---|---|---|
@@ -102,22 +116,10 @@ ai-council-mvp/
    | `OPENAI_API_KEY` | Secret (나중에) | OpenAI 크레딧 충전 후 추가 |
 
    > 실제 이메일·카카오 ID·비밀번호는 이 저장소 파일에 적지 않습니다. Cloudflare 화면에서만 입력하세요.
-3. `https://ai-council-api.cdaeyong.workers.dev/health` 에서 확인
-   - `"models": { "gemini": true, "openai": false }`
-   - `"auth": { "supabase": true, "passcode": false, "allowlist": true }`
-
-### ⬜ 남은 것 ② — Supabase Redirect URLs 에 주소 추가
-Supabase 대시보드(`irangcoop-auth` 프로젝트) → **Authentication → URL Configuration → Redirect URLs** 에 추가:
-
-- `https://daeyongchoi.github.io/ai-council-mvp/`  ← **필수** (웹 화면의 `redirectTo` 는 `origin + pathname` = 이 주소)
-- (로컬 테스트용) `http://localhost:8000/` — `python3 -m http.server 8000` 으로 띄울 때
-
-Google·Kakao 개발자 콘솔의 redirect URI 는 이미 Supabase 콜백(`https://<project>.supabase.co/auth/v1/callback`)으로
-설정돼 있어(출결관리에서 Google·Kakao 라이브 운영 중) 추가 변경이 필요 없습니다.
-
-### ⬜ 남은 것 ③ — (선택) 나중에 OpenAI 연결
-OpenAI Platform 에서 크레딧 충전 → API 키 발급 → Worker Secret 에 `OPENAI_API_KEY` 추가 → Deploy.
-끝. 화면 상단 배지가 “ChatGPT 키 대기 중” → “ChatGPT 연결됨” 으로 바뀌고 2개 모델 교차 토론이 자동으로 켜집니다.
+3. **Supabase Redirect URLs** (`irangcoop-auth` 프로젝트 → Authentication → URL Configuration):
+   - `https://daeyongchoi.github.io/ai-council-mvp/`  ← 필수 (웹 화면의 `redirectTo` 는 `origin + pathname` = 이 주소)
+   - (로컬 테스트용) `http://localhost:8000/`
+   - Google·Kakao 개발자 콘솔의 redirect URI 는 이미 Supabase 콜백(`https://<project>.supabase.co/auth/v1/callback`)이라 추가 변경이 필요 없습니다.
 
 ### config.js 한 줄
 다른 이름/다른 계정의 Worker 로 옮길 때는 `config.js` 의 이 한 줄만 바꾸면 됩니다.

@@ -536,7 +536,7 @@ a { color: var(--info); }
 .msg-card[data-state="error"] .state-badge { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-line); }
 .msg-card[data-state="absent"], .msg-card[data-state="skipped"] {
   border-style: dashed; border-top-style: dashed; border-top-color: var(--line-strong);
-  background: var(--surface-2); box-shadow: none;
+  background: var(--surface-2); box-shadow: none; align-self: start;
 }
 .msg-card[data-state="absent"] .avatar, .msg-card[data-state="skipped"] .avatar { filter: grayscale(.8); opacity: .6; }
 

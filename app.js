@@ -1313,6 +1313,7 @@
   }
 
   function updateStepNames(solo, label) {
+    $('round1-title').textContent = solo ? '1라운드 · 답변' : '1라운드 · 각자 답변';
     $('step-r1-name').textContent = solo ? '1라운드 · ' + label + ' 답변' : '1라운드 · 각자 답변';
     applyRound2Labels(solo);
     $('step-final-name').textContent = '최종 종합';
