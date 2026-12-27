@@ -1,8 +1,9 @@
-# AI 회의실 v2.0 — 0원 4모델 × 사회자 × Q&A
+# AI 회의실 v2.1 — 0원 4모델 × 사회자 × Q&A × 외부 AI 웹 릴레이
 
 **Gemini · Llama 3.3 70B · GLM 4.7 Flash · GPT-OSS 120B** 무료 모델 중 원하는 AI를 고르면,
 독립된 **사회자(Moderator) AI**가 회의를 열고 → 각자 답하고 → 서로 검토한 뒤 → 최종 회의록으로 정리합니다.
-회의가 끝난 뒤에도 **실시간 추가 질문(Q&A)** 과 **내 의견(사람 참여)** 으로 한계 없이 이어서 대화할 수 있습니다.
+회의가 끝난 뒤에도 **실시간 추가 질문(Q&A)** 과 **내 의견(사람 참여)** 으로 한계 없이 이어서 대화할 수 있고,
+**Claude · ChatGPT** 는 API 키 없이 **0원 무료 웹 릴레이(복붙 참여)** 로 의견을 더할 수 있습니다.
 
 - **웹 화면 (GitHub Pages)**: <https://daeyongchoi.github.io/ai-council-mvp/>
 - **중계 서버 (Cloudflare Worker)**: <https://ai-council-api.cdaeyong.workers.dev>
@@ -67,6 +68,16 @@
   - **내 의견 추가**는 사람 말풍선으로 회의록에 기록되고, 이어지는 질문·**“이 의견 반영해 사회자 재정리”** 요청 시 모든 AI가 내 의견을 반영합니다.
   - 전체 복사 / `.md` / `.txt` 저장에 Q&A와 내 의견이 모두 포함됩니다.
 
+### 🌐 외부 AI 무료 웹 릴레이 (Claude · ChatGPT 0원 복붙 참여) — v2.1
+- **API 자동 호출이 아닙니다.** Cloudflare Worker·Secret·모델 설정은 전혀 건드리지 않고, 프런트엔드(`index.html` · `app.js` · `styles.css` · `README.md`)만으로 구현한 0원 방식입니다.
+- 회의가 끝나면 **Q&A 카드 바로 위**에 `🌐 외부 AI 의견 추가 (Claude · ChatGPT 0원 웹 릴레이)` 카드가 열립니다.
+  - **대상 선택 2개**: `Claude`([claude.ai/new](https://claude.ai/new) 새 창, 테라코타) · `ChatGPT`([chatgpt.com](https://chatgpt.com/) 새 창, 에메랄드)
+  - **`1️⃣ 질문 프롬프트 복사`** — 현재 회의의 **안건 + 사회자 개회 + 1·2라운드 각 AI 핵심 요약 + 내 의견 + 기존 외부 AI 의견 + 최종 결론(+최신 재정리)** 을 한국어 프롬프트로 자동 조립해 클립보드에 복사합니다.
+    `navigator.clipboard.writeText` 실패 시 `execCommand('copy')` → 그래도 막히면 프롬프트 상자를 펼쳐 직접 복사하도록 안내합니다. 복사 성공 시 `"Claude용 프롬프트를 복사했어요! 새 창에서 붙여넣고 답변을 가져오세요."` 토스트와 새 창 열기 버튼을 보여 줍니다.
+  - **`2️⃣ 답변 붙여넣기` + `회의록에 추가`** — 붙여넣은 답변을 **`Claude · 무료 웹 릴레이`** / **`ChatGPT · 무료 웹 릴레이`** 배지의 전용 말풍선(브랜드 컬러)으로 회의록에 추가합니다. 말풍선 안에 **`답변 복사`** · **`이 의견 반영해 사회자 재정리`** 버튼이 있습니다.
+- **사회자·다른 4개 AI 맥락 연동**: 추가된 의견은 `Claude (외부 웹 릴레이)` · `ChatGPT (외부 웹 릴레이)` 라는 **정식 발언자**로 회의 맥락(`buildMeetingContext`)에 들어가, 이어지는 **사회자 재정리**·**모든 AI Q&A**·**`.md`/`.txt` 내보내기**·**전체 복사**에 빠짐없이 반영됩니다.
+- 상단 상태 바에는 `Claude · ChatGPT 웹 릴레이 지원` 필(무료·복붙 참여, API 자동 호출 아님 안내 툴팁)이 가볍게 표시되고, 설정 화면의 `ChatGPT (키 대기 중)` 카드에는 `또는 회의 후 무료 웹 릴레이(복붙)로 바로 참여 가능` 안내가 붙습니다.
+
 ### 🔐 로그인 · 보안 (v1 그대로 유지)
 - Google · Kakao 소셜 로그인(Supabase Auth PKCE), 허용 계정 화이트리스트(`ALLOWED_EMAILS`·`ALLOWED_PROVIDER_IDS`), 비밀번호 보조 수단(`ACCESS_PASSCODE`).
 - CORS 허용 출처 `https://daeyongchoi.github.io`, Bearer 토큰 검증, 속도·길이·토큰 제한, 오류에 업스트림 키/본문 미노출.
@@ -82,7 +93,7 @@ ai-council-mvp/
 ├─ index.html          화면 (로그인 · 안건/모델 선택 · 회의 · Q&A · 비밀번호 모달)
 ├─ styles.css          라이트/다크 디자인 (v2 모델 선택·사회자·Q&A·사고 과정 토글)
 ├─ config.js           ★ API_BASE · Supabase 공개 키 · REQUIRE_AUTH (공개 값만)
-├─ app.js              로그인·상태 확인·회의 진행·Q&A·내보내기
+├─ app.js              로그인·상태 확인·회의 진행·Q&A·외부 AI 웹 릴레이·내보내기
 ├─ README.md           이 문서
 └─ worker/
    ├─ worker.js        Cloudflare Worker v2 (인증 + Gemini/OpenAI/Workers AI/사회자 중계)
@@ -94,7 +105,7 @@ ai-council-mvp/
 
 ## 3. 배포 현황 (2026-12-27)
 
-- **GitHub Public 저장소 + GitHub Pages**: <https://daeyongchoi.github.io/ai-council-mvp/> (`main` 루트)
+- **GitHub Public 저장소 + GitHub Pages**: <https://daeyongchoi.github.io/ai-council-mvp/> (`main` 루트, v2.1 웹 릴레이 포함)
 - **Cloudflare Worker `ai-council-api`** v2.0.0: <https://ai-council-api.cdaeyong.workers.dev>
   - 바인딩: `AI` (Workers AI, `[ai] binding = "AI"`)
   - Secret: `GEMINI_API_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `ALLOWED_EMAILS`, `ALLOWED_PROVIDER_IDS` (값은 저장소에 없음)

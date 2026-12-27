@@ -25,6 +25,15 @@
   var MAX_CONTEXT_CHARS = 13000;
   var HUMAN_NAME = '최대용';
 
+  /* 외부 AI 무료 웹 릴레이 (Claude · ChatGPT 0원 복붙 참여)
+   *   API 자동 호출이 아니라, 사용자가 무료 웹 화면에 프롬프트를 붙여넣고 받은 답변을
+   *   다시 붙여넣어 회의록에 '정식 발언'으로 추가하는 0원 방식입니다. */
+  var RELAY_VENDORS = {
+    claude: { key: 'claude', label: 'Claude', badge: 'Claude · 무료 웹 릴레이', speaker: 'Claude (외부 웹 릴레이)', monogram: 'Cl', url: 'https://claude.ai/new', urlLabel: 'claude.ai' },
+    chatgpt: { key: 'chatgpt', label: 'ChatGPT', badge: 'ChatGPT · 무료 웹 릴레이', speaker: 'ChatGPT (외부 웹 릴레이)', monogram: 'G', url: 'https://chatgpt.com/', urlLabel: 'chatgpt.com' }
+  };
+  var MAX_RELAY_CHARS = 4000;
+
   function resolveApiBase() {
     var base = String(CFG.API_BASE || '').replace(/\/+$/, '');
     try {
@@ -492,6 +501,7 @@
 
   var selectedModels = null;   // null = 아직 초기화 전
   var qaTarget = 'moderator';
+  var relayVendor = 'claude';  // 외부 AI 웹 릴레이 대상 (claude | chatgpt)
 
   var authClient = null;
   var authLoadPromise = null;
@@ -1219,6 +1229,9 @@
       main.appendChild(top);
       main.appendChild(el('span', 'model-vendor', info.vendor + (avail ? '' : (p === 'openai' ? ' · OPENAI_API_KEY 등록 시 자동 합류' : ' · Workers AI 바인딩 필요'))));
       main.appendChild(el('span', 'model-role', info.role));
+      if (!avail && p === 'openai') {
+        main.appendChild(el('span', 'model-relay-note', '또는 회의 후 무료 웹 릴레이(복붙)로 바로 참여 가능'));
+      }
       if (isSubstituted(p)) {
         main.appendChild(el('span', 'model-sub', info.requestedLabel + ' 는 2026-11-20 카탈로그 종료 → ' + shortModelName(effectiveModelName(p)) + ' 로 연결'));
       }
@@ -2020,18 +2033,25 @@
       renderQaTargets(run);
       renderQaAll(run);
       updateQaForm();
+      var relayCard = $('relay-card');
+      if (relayCard) relayCard.hidden = false;
+      renderRelayTargets();
     } else {
       $('qa-card').hidden = true;
+      var relayCardOff = $('relay-card');
+      if (relayCardOff) relayCardOff.hidden = true;
     }
     var appVisible = $('app-screen') && !$('app-screen').hidden;
     if (appVisible) {
       if (run.aborted && !run.authPrompted) showToast('회의를 중지했어요.');
       else if (!run.aborted && run.hadError) showToast('일부 단계에 문제가 있었어요. 안내를 확인해 주세요.');
-      else if (hasAnyText && !run.aborted) showToast('회의가 끝났어요. 이어서 Q&A로 더 물어보거나 내 의견을 남겨 보세요.');
+      else if (hasAnyText && !run.aborted) showToast('회의가 끝났어요. 외부 AI(Claude·ChatGPT) 의견을 더하거나 Q&A로 이어서 물어보세요.');
     }
     updateStartState();
     if (hasAnyText && !run.aborted) {
-      try { $('qa-card').scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { /* 무시 */ }
+      var scrollTarget = $('relay-card');
+      if (!scrollTarget || scrollTarget.hidden) scrollTarget = $('qa-card');
+      try { scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { /* 무시 */ }
     }
   }
 
@@ -2101,6 +2121,7 @@
     $('qa-list').textContent = '';
     $('qa-targets').textContent = '';
     $('qa-input').value = '';
+    resetRelayPanel();
     $('export-bar').hidden = true;
     $('meeting-neurons').hidden = true;
     $('meeting-neurons').textContent = '';
@@ -2138,6 +2159,7 @@
     $('qa-card').hidden = true;
     $('qa-list').textContent = '';
     $('qa-targets').textContent = '';
+    resetRelayPanel();
     $('export-bar').hidden = true;
     $('meeting-neurons').hidden = true;
     current = createEmptyRun(current.runId || 0, '', [], true);
@@ -2211,6 +2233,279 @@
     send.disabled = !!(current && current.qaBusy);
   }
 
+  /* ========================================================================
+   *  외부 AI 무료 웹 릴레이 (Claude · ChatGPT 0원 복붙 참여)
+   *    · API 자동 호출 없음 — 무료 웹 화면에 프롬프트를 복사해 붙여넣고,
+   *      받은 답변을 다시 붙여넣으면 회의록에 '정식 발언'으로 추가됩니다.
+   *    · 추가된 의견은 buildMeetingContext(사회자 재정리 · Q&A)와
+   *      buildTranscript(.md/.txt · 전체 복사)에 모두 포함됩니다.
+   * ====================================================================== */
+
+  function relayInfo(vendor) { return RELAY_VENDORS[vendor] || RELAY_VENDORS.claude; }
+  function relayLabel(vendor) { return relayInfo(vendor).label; }
+  function relayBadge(vendor) { return relayInfo(vendor).badge; }
+  function relaySpeaker(vendor) { return relayInfo(vendor).speaker; }
+
+  function latestResummary(run) {
+    var latest = null;
+    (run.qa || []).forEach(function (item) {
+      if (item && item.type === 'qa' && item.isResummarize && item.target === 'moderator' && !item.pending && item.ok && item.text) latest = item;
+    });
+    return latest;
+  }
+
+  /* 긴 답변을 줄줄이 자르지 않고 '줄 단위 핵심 요약'으로 줄여 줍니다 */
+  function relayExcerpt(text, max) {
+    var s = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+    if (!s) return '';
+    if (s.length <= max) return s;
+    var lines = s.split('\n');
+    var out = [];
+    var total = 0;
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i].replace(/\s+$/, '');
+      if (!ln.trim()) continue;
+      if (out.length && total + ln.length + 1 > max) break;
+      if (!out.length && ln.length > max) { out.push(truncateText(ln, max)); total = max; break; }
+      out.push(ln);
+      total += ln.length + 1;
+    }
+    if (total < s.length) out.push('…(이하 생략)');
+    return out.join('\n');
+  }
+
+  function relayResummaryPrompt(vendor) {
+    var v = relayInfo(vendor);
+    return '위 회의록에 추가된 ' + v.speaker + ' 의견을 반영해 최종 결론을 다시 정리해 주세요. "## 최종 결론", "## 합의한 점", "## 맞선 쟁점", "## 추천 실행안", "## 확인이 필요한 것" 형식으로 간결하게 업데이트해 주세요.';
+  }
+
+  /* 외부 AI(Claude · ChatGPT)에 붙여넣을 질문 프롬프트 자동 조립 */
+  function buildRelayPrompt(run, vendor) {
+    var v = relayInfo(vendor);
+    var L = [];
+    L.push('[회의록 — AI 회의실 v2 · 무료 AI 토론 + 사회자]');
+    L.push('');
+    L.push('[안건]');
+    L.push(run.question || '');
+
+    var opening = run.results.opening;
+    if (opening && opening.ok && opening.text) {
+      L.push('');
+      L.push('[사회자 개회 · 쟁점 정리]');
+      L.push(relayExcerpt(opening.text, 700));
+    }
+
+    var r1Ok = run.selected.filter(function (p) { return run.results.r1[p] && run.results.r1[p].ok; });
+    r1Ok.forEach(function (p) {
+      L.push('');
+      L.push('[1라운드 — ' + providerLabel(p) + ' · 핵심 요약]');
+      L.push(relayExcerpt(run.results.r1[p].text, 700));
+    });
+
+    var r2Ok = run.selected.filter(function (p) { return run.results.r2[p] && run.results.r2[p].ok; });
+    var solo = r1Ok.length < 2;
+    r2Ok.forEach(function (p) {
+      L.push('');
+      L.push('[2라운드 — ' + providerLabel(p) + (solo ? ' · 자기 교차 검토' : ' · 교차 검증') + ' 핵심 요약]');
+      L.push(relayExcerpt(run.results.r2[p].text, 700));
+    });
+
+    var humanParts = [];
+    var relayParts = [];
+    var qaBrief = [];
+    (run.qa || []).forEach(function (item) {
+      if (item.type === 'human' && item.text) {
+        humanParts.push(item.text);
+      } else if (item.type === 'relay' && item.text) {
+        relayParts.push('[' + relaySpeaker(item.vendor) + ']\n' + truncateText(item.text, 1600));
+      } else if (item.type === 'qa' && !item.pending && item.ok && item.text && !item.isResummarize) {
+        qaBrief.push('Q. ' + truncateText(item.displayQuestion || item.question, 180) + ' → A. ' + truncateText(item.text, 320));
+      }
+    });
+    if (humanParts.length) {
+      L.push('');
+      L.push('[내 의견 — ' + HUMAN_NAME + '(사람)]');
+      L.push(humanParts.join('\n'));
+    }
+    if (relayParts.length) {
+      L.push('');
+      L.push('[기존 외부 AI 의견 — 무료 웹 릴레이]');
+      L.push(relayParts.join('\n\n'));
+    }
+
+    var f = run.results.final;
+    if (f && f.ok && f.text) {
+      L.push('');
+      L.push('[최종 결론 — 사회자]');
+      L.push(relayExcerpt(f.text, 1800));
+    }
+    var latestResum = latestResummary(run);
+    if (latestResum) {
+      L.push('');
+      L.push('[사회자 재정리 — 최신]');
+      L.push(relayExcerpt(latestResum.text, 1500));
+    }
+    if (qaBrief.length) {
+      if (qaBrief.length > 3) qaBrief = qaBrief.slice(qaBrief.length - 3);
+      L.push('');
+      L.push('[앞선 추가 질문 · 답변 (요약)]');
+      L.push(qaBrief.join('\n'));
+    }
+
+    L.push('');
+    L.push('---');
+    L.push('[요청]');
+    L.push('당신은 ' + v.label + '입니다. 위 회의록은 다른 무료 AI들과 사회자가 토론한 내용입니다. 당신은 이 회의에 참여하지 않았으니, 회의록을 꼼꼼히 읽고 다른 AI들이 놓쳤거나 더 보탤 만한 관점을 한국어로 정리해 주세요.');
+    L.push('- 첫 줄: 핵심 의견 한 문장');
+    L.push('- "- " 목록 4~6개: 동의하는 점 · 반박하거나 보완할 점 · 빠진 관점 · 바로 할 실행 아이디어');
+    L.push('- 마지막: 확인이 필요한 사실이나 꼭 던져야 할 질문 1~2개');
+    L.push('- 전체 450~700자, 한국어 해요체(존댓말). 표·코드블록·제목(#)은 쓰지 마세요.');
+    L.push('- 확실하지 않은 사실은 지어내지 말고 "확인 필요"라고 표시하세요.');
+    return L.join('\n');
+  }
+
+  function renderRelayTargets() {
+    var v = relayInfo(relayVendor);
+    ['claude', 'chatgpt'].forEach(function (k) {
+      var a = $('relay-target-' + k);
+      if (!a) return;
+      var on = k === relayVendor;
+      a.classList.toggle('is-active', on);
+      if (on) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current');
+    });
+    var copyHint = $('relay-copy-hint');
+    if (copyHint) copyHint.textContent = '대상: ' + v.label + ' — 1단계 버튼을 누르면 ' + v.label + '용 질문 프롬프트가 복사돼요.';
+    var openLink = $('relay-open-link');
+    if (openLink) { openLink.href = v.url; openLink.textContent = v.label + ' 새 창 열기 (' + v.urlLabel + ') ↗'; }
+    var input = $('relay-input');
+    if (input) input.placeholder = '예) ' + v.label + '가 답한 내용을 그대로 붙여넣어 주세요.';
+    var addHint = $('relay-add-hint');
+    if (addHint) addHint.textContent = '대상: ' + v.label + ' · 붙여넣고 [회의록에 추가]를 누르면 ' + v.label + ' 말풍선으로 남아요.';
+  }
+
+  function resetRelayPanel() {
+    var card = $('relay-card');
+    if (card) card.hidden = true;
+    var input = $('relay-input');
+    if (input) input.value = '';
+    var status = $('relay-status');
+    if (status) { status.hidden = true; status.className = 'relay-status'; status.textContent = ''; }
+    var fb = $('relay-fallback');
+    if (fb) fb.hidden = true;
+    var fbText = $('relay-fallback-text');
+    if (fbText) fbText.value = '';
+    var openLink = $('relay-open-link');
+    if (openLink) openLink.hidden = true;
+    relayVendor = 'claude';
+    renderRelayTargets();
+  }
+
+  function onRelayCopyPrompt() {
+    var run = current;
+    if (!run || !run.question) return;
+    var v = relayInfo(relayVendor);
+    var prompt = buildRelayPrompt(run, relayVendor);
+    var fb = $('relay-fallback');
+    var fbText = $('relay-fallback-text');
+    var status = $('relay-status');
+    var openLink = $('relay-open-link');
+    if (fbText) fbText.value = prompt;
+    copyText(prompt).then(function (ok) {
+      if (ok) {
+        if (fb) fb.hidden = true;
+        if (openLink) { openLink.hidden = false; openLink.href = v.url; openLink.textContent = v.label + ' 새 창 열기 (' + v.urlLabel + ') ↗'; }
+        if (status) {
+          status.hidden = false;
+          status.className = 'relay-status is-ok';
+          status.textContent = '✓ ' + v.label + '용 프롬프트를 복사했어요 (' + fmtNum(prompt.length) + '자). 새 창에서 붙여넣고 답변을 가져오세요.';
+        }
+        showToast(v.label + '용 프롬프트를 복사했어요! 새 창에서 붙여넣고 답변을 가져오세요.');
+      } else {
+        if (fb) fb.hidden = false;
+        if (status) {
+          status.hidden = false;
+          status.className = 'relay-status is-warn';
+          status.textContent = '자동 복사가 막혀 있어요. 아래 프롬프트 상자를 길게 눌러 전체 선택 → 복사 → ' + v.label + ' 새 창에 붙여넣어 주세요.';
+        }
+        showToast('복사가 막혀 있어요. 아래 프롬프트 상자에서 직접 복사해 주세요.');
+        try { if (fbText) { fbText.focus(); fbText.select(); } } catch (e) { /* 무시 */ }
+      }
+    });
+  }
+
+  function addRelayOpinion(run, vendor, text) {
+    var v = relayInfo(vendor);
+    var item = { id: ++run.qaSeq, type: 'relay', vendor: v.key, text: text, at: Date.now() };
+    run.qa.push(item);
+    renderQaItem(run, item);
+    var input = $('relay-input');
+    if (input) input.value = '';
+    var status = $('relay-status');
+    if (status) {
+      status.hidden = false;
+      status.className = 'relay-status is-ok';
+      status.textContent = '✓ ' + v.badge + ' 의견을 회의록에 추가했어요. 이어지는 Q&A·사회자 재정리·내보내기에 반영돼요.';
+    }
+    updateNeurons(run);
+    try { if (item._el) item._el.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) { /* 무시 */ }
+    showToast(v.label + ' 의견을 회의록에 추가했어요. 이어지는 Q&A와 사회자 재정리에 반영돼요.');
+  }
+
+  function onRelayAdd() {
+    var run = current;
+    if (!run || !run.question) return;
+    if (run.running) { showToast('회의가 끝난 뒤에 추가할 수 있어요.'); return; }
+    var input = $('relay-input');
+    var text = (input ? input.value || '' : '').trim();
+    if (!text) {
+      showToast(relayLabel(relayVendor) + ' 답변을 먼저 붙여넣어 주세요.');
+      try { if (input) input.focus(); } catch (e) { /* 무시 */ }
+      return;
+    }
+    if (text.length > MAX_RELAY_CHARS) { showToast('답변은 ' + fmtNum(MAX_RELAY_CHARS) + '자 이내로 붙여넣어 주세요.'); return; }
+    addRelayOpinion(run, relayVendor, text);
+  }
+
+  function renderRelayItem(run, item, turn) {
+    var rv = relayInfo(item.vendor);
+    var rel = el('article', 'qa-answer relay-answer provider-' + rv.key);
+    rel.setAttribute('data-relay-vendor', rv.key);
+    rel.setAttribute('aria-label', rv.badge);
+
+    var rhead = el('div', 'qa-answer-head');
+    var rav = el('span', 'avatar', rv.monogram);
+    rav.setAttribute('aria-hidden', 'true');
+    rhead.appendChild(rav);
+    rhead.appendChild(el('span', 'qa-answer-name', rv.label));
+    rhead.appendChild(el('span', 'relay-badge', rv.badge));
+    rel.appendChild(rhead);
+
+    var rmeta = el('div', 'qa-answer-meta');
+    rmeta.appendChild(el('span', 'meta-chip', '외부 AI 의견 · 0원 웹 릴레이(복붙) · ' + formatDateTime(new Date(item.at || Date.now()))));
+    rel.appendChild(rmeta);
+
+    var rbody = el('div', 'qa-answer-body');
+    setRichText(rbody, item.text || '');
+    rel.appendChild(rbody);
+
+    var rfoot = el('div', 'qa-answer-foot');
+    var rcopy = el('button', 'btn-mini', '답변 복사');
+    rcopy.type = 'button';
+    rcopy.addEventListener('click', function () {
+      copyText(item.text).then(function (ok) { showToast(ok ? rv.label + ' 답변을 복사했어요.' : '복사가 막혀 있어요. 회의록 저장을 이용해 주세요.'); });
+    });
+    rfoot.appendChild(rcopy);
+    var rresum = el('button', 'btn-mini btn-resummarize', '이 의견 반영해 사회자 재정리');
+    rresum.type = 'button';
+    rresum.addEventListener('click', function () {
+      sendQa({ target: 'moderator', text: relayResummaryPrompt(item.vendor), isResummarize: true, displayQuestion: '외부 AI 의견 반영해 사회자 재정리 — ' + rv.badge });
+    });
+    rfoot.appendChild(rresum);
+    rel.appendChild(rfoot);
+
+    turn.appendChild(rel);
+  }
+
   /* 회의 맥락 조립 (Q&A·재정리 시 모든 AI가 공유) */
   function buildMeetingContext(run) {
     var r1Ok = run.selected.filter(function (p) { return run.results.r1[p] && run.results.r1[p].ok; });
@@ -2222,14 +2517,19 @@
     headParts.push('[안건]\n' + run.question);
     if (openingOk) headParts.push('[사회자 개회 · 쟁점 정리]\n' + truncateText(run.results.opening.text, 800));
 
-    // 내 의견(사람)은 항상 온전히 포함
+    // 내 의견(사람) · 외부 AI 웹 릴레이 의견은 항상 온전히 포함
+    var latestResum = latestResummary(run);
     var humanParts = [];
+    var relayParts = [];
     var otherQaParts = [];
     (run.qa || []).forEach(function (item) {
       if (item.type === 'human') {
         humanParts.push('[내 의견 — ' + HUMAN_NAME + '(사람)]\n' + item.text);
+      } else if (item.type === 'relay' && item.text) {
+        relayParts.push('[' + relaySpeaker(item.vendor) + ' — 무료 웹 릴레이]\n' + truncateText(item.text, 1400));
       } else if (item.type === 'qa' && !item.pending && item.ok && item.text) {
-        var qLabel = item.isResummarize ? '내 의견 반영 재정리 요청' : truncateText(item.question, 240);
+        if (item === latestResum) return; // 최신 재정리는 [최종 결론 재정리]로 따로 포함
+        var qLabel = item.isResummarize ? '재정리 요청' : truncateText(item.question, 240);
         otherQaParts.push('[Q → ' + qaTargetName(item.target) + '] ' + qLabel + '\n[A] ' + truncateText(item.text, 450));
       }
     });
@@ -2237,7 +2537,9 @@
 
     var tailParts = [];
     if (humanParts.length) tailParts.push('[내 의견 기록 — 반드시 반영]\n' + humanParts.join('\n'));
-    if (finalOk) tailParts.push('[최종 결론 — 사회자]\n' + truncateText(run.results.final.text, 2200));
+    if (relayParts.length) tailParts.push('[외부 AI 의견 — Claude·ChatGPT 무료 웹 릴레이 · 반드시 반영]\n' + relayParts.join('\n\n'));
+    if (finalOk) tailParts.push('[최종 결론 — 사회자]\n' + truncateText(run.results.final.text, latestResum ? 1400 : 2200));
+    if (latestResum) tailParts.push('[최종 결론 재정리 — 사회자(최신) · 반드시 반영]\n' + truncateText(latestResum.text, 2000));
     if (otherQaParts.length) tailParts.push('[앞선 추가 질문 · 답변]\n' + otherQaParts.join('\n\n'));
 
     var fixedLen = headParts.join('\n\n').length + tailParts.join('\n\n').length + 40;
@@ -2263,11 +2565,11 @@
     if (target === 'moderator') {
       system = MODERATOR_QA_SYSTEM;
       requestLead = isResummarize
-        ? '내 의견(사람)을 반영해 최종 결론을 다시 정리해 주세요. "## 최종 결론", "## 합의한 점", "## 맞선 쟁점", "## 추천 실행안", "## 확인이 필요한 것" 형식으로 간결하게 업데이트해 주세요.'
+        ? '위 회의 맥락에 정리된 [내 의견 기록]과 [외부 AI 의견 — Claude·ChatGPT 무료 웹 릴레이]을 모두 반영해 최종 결론을 다시 정리해 주세요. "## 최종 결론", "## 합의한 점", "## 맞선 쟁점", "## 추천 실행안", "## 확인이 필요한 것" 형식으로 간결하게 업데이트해 주세요.'
         : '사회자로서 위 회의 맥락 전체를 반영해 아래 질문에 답해 주세요.';
     } else {
       system = seatSystem(target, QA_PARTICIPANT_NOTE);
-      requestLead = '위 회의 맥락 전체와 내 의견(사람)을 반영해, 당신(' + providerLabel(target) + ')의 관점에서 아래 질문에 답해 주세요.';
+      requestLead = '위 회의 맥락 전체와 내 의견(사람)·외부 AI 웹 릴레이 의견을 반영해, 당신(' + providerLabel(target) + ')의 관점에서 아래 질문에 답해 주세요.';
     }
     var content = '[회의 맥락]\n' + context + '\n\n[요청]\n' + requestLead + '\n질문: ' + question;
     return {
@@ -2292,6 +2594,12 @@
     var turn = el('div', 'qa-turn');
     turn.setAttribute('data-qa-id', String(item.id));
     item._el = turn;
+
+    if (item.type === 'relay') {
+      renderRelayItem(run, item, turn);
+      list.appendChild(turn);
+      return;
+    }
 
     if (item.type === 'human') {
       var q = el('div', 'qa-question is-human');
@@ -2514,6 +2822,12 @@
     L.push('- 참여 AI: ' + run.selected.map(function (p) {
       return providerLabel(p) + (effectiveModelName(p) ? ' (' + effectiveModelName(p) + ')' : '');
     }).join(', '));
+    var relayItems = (run.qa || []).filter(function (it) { return it.type === 'relay'; });
+    if (relayItems.length) {
+      var relayNames = [];
+      relayItems.forEach(function (it) { var nm = relaySpeaker(it.vendor); if (relayNames.indexOf(nm) === -1) relayNames.push(nm); });
+      L.push('- 외부 AI 의견(무료 웹 릴레이): ' + relayNames.join(', '));
+    }
 
     function pushAnswer(res, title) {
       L.push('');
@@ -2586,12 +2900,17 @@
       L.push('사유: ' + (f && f.message ? f.message : '최종 결론을 만들지 못했어요.'));
     }
 
-    // 추가 질문 · 내 의견
+    // 추가 질문 · 내 의견 · 외부 AI 웹 릴레이
     if (run.qa && run.qa.length) {
       L.push('');
-      L.push(md ? '## 추가 질문 · 내 의견 (Q&A)' : '[추가 질문 · 내 의견 (Q&A)]');
+      L.push(md ? '## 추가 질문 · 내 의견 · 외부 AI 웹 릴레이 (Q&A)' : '[추가 질문 · 내 의견 · 외부 AI 웹 릴레이 (Q&A)]');
       run.qa.forEach(function (item) {
         L.push('');
+        if (item.type === 'relay') {
+          L.push(md ? ('**' + relayBadge(item.vendor) + ' (외부 AI 의견 · ' + relaySpeaker(item.vendor) + '):**') : (relayBadge(item.vendor) + ' (외부 AI 의견 · ' + relaySpeaker(item.vendor) + '):'));
+          L.push(item.text || '');
+          return;
+        }
         if (item.type === 'human') {
           L.push(md ? ('**내 의견 — ' + HUMAN_NAME + ' (사람):** ' + item.text) : ('내 의견 — ' + HUMAN_NAME + ' (사람): ' + item.text));
           return;
@@ -2625,7 +2944,7 @@
     if (!current || !current.question) return;
     var text = buildTranscript(current, 'md');
     copyText(text).then(function (ok) {
-      showToast(ok ? '회의록 전체(Q&A·내 의견 포함)를 복사했어요.' : '복사가 막혀 있어요. .txt 저장을 눌러 주세요.');
+      showToast(ok ? '회의록 전체(Q&A·내 의견·외부 AI 웹 릴레이 포함)를 복사했어요.' : '복사가 막혀 있어요. .txt 저장을 눌러 주세요.');
     });
   }
 
@@ -2698,6 +3017,25 @@
       }
     });
 
+    // 외부 AI 무료 웹 릴레이 (Claude · ChatGPT 복붙 참여)
+    ['claude', 'chatgpt'].forEach(function (k) {
+      var a = $('relay-target-' + k);
+      if (a) a.addEventListener('click', function () { relayVendor = k; renderRelayTargets(); });
+    });
+    var relayCopyBtn = $('btn-relay-copy');
+    if (relayCopyBtn) relayCopyBtn.addEventListener('click', onRelayCopyPrompt);
+    var relayAddBtn = $('btn-relay-add');
+    if (relayAddBtn) relayAddBtn.addEventListener('click', onRelayAdd);
+    var relayInput = $('relay-input');
+    if (relayInput) relayInput.addEventListener('keydown', function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+        ev.preventDefault();
+        onRelayAdd();
+      }
+    });
+    var relayFbText = $('relay-fallback-text');
+    if (relayFbText) relayFbText.addEventListener('focus', function () { try { relayFbText.select(); } catch (e) { /* 무시 */ } });
+
     document.addEventListener('keydown', function (ev) {
       if (ev.key === 'Escape' && $('passcode-modal') && !$('passcode-modal').hidden) closePasscodeModal(false);
     });
@@ -2713,6 +3051,7 @@
     initTheme();
     bindEvents();
     passcode = loadPasscode();
+    renderRelayTargets();
     renderHealth();
     initAuth().catch(function (e) {
       try { console.error('[ai-council] auth init error:', e && e.message ? e.message : String(e)); } catch (e2) { /* 무시 */ }
