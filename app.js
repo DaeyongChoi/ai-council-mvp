@@ -2907,7 +2907,7 @@
       run.qa.forEach(function (item) {
         L.push('');
         if (item.type === 'relay') {
-          L.push(md ? ('**' + relayBadge(item.vendor) + ' (외부 AI 의견 · ' + relaySpeaker(item.vendor) + '):**') : (relayBadge(item.vendor) + ' (외부 AI 의견 · ' + relaySpeaker(item.vendor) + '):'));
+          L.push(md ? ('**' + relayBadge(item.vendor) + ' — 외부 AI 의견:**') : (relayBadge(item.vendor) + ' — 외부 AI 의견:'));
           L.push(item.text || '');
           return;
         }
