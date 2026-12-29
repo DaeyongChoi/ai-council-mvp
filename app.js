@@ -2024,6 +2024,8 @@
     $('export-bar').hidden = !showBar;
     $('btn-copy-all').hidden = !hasAnyText;
     $('btn-download-md').hidden = !hasAnyText;
+    var memMeetingBtn = $('btn-mem-from-meeting');
+    if (memMeetingBtn) memMeetingBtn.hidden = !finalOk;
     $('btn-download-txt').hidden = !hasAnyText;
     $('btn-retry').hidden = !(run.hadError || run.aborted);
     updateNeurons(run);
@@ -3006,8 +3008,32 @@
     $('btn-copy-all').addEventListener('click', onCopyAll);
     $('btn-download-md').addEventListener('click', function () { onDownload('md'); });
     $('btn-download-txt').addEventListener('click', function () { onDownload('txt'); });
+    var memMeetingBtn = $('btn-mem-from-meeting');
+    if (memMeetingBtn) memMeetingBtn.addEventListener('click', saveMeetingToMemory);
     $('btn-retry').addEventListener('click', function () { startMeeting(); });
     $('btn-new-meeting').addEventListener('click', onNewMeeting);
+
+    // 기억함 (v2.2)
+    var memAddBtn = $('btn-mem-add');
+    if (memAddBtn) memAddBtn.addEventListener('click', addMemoryFromForm);
+    var memCopyAllBtn = $('btn-mem-copy-all');
+    if (memCopyAllBtn) memCopyAllBtn.addEventListener('click', copyAllMemories);
+    var memInput = $('mem-input');
+    if (memInput) memInput.addEventListener('keydown', function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+        ev.preventDefault();
+        addMemoryFromForm();
+      }
+    });
+    Array.prototype.slice.call(document.querySelectorAll('.mem-filter')).forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        memFilter = btn.getAttribute('data-cat') || '전체';
+        Array.prototype.slice.call(document.querySelectorAll('.mem-filter')).forEach(function (b) {
+          b.classList.toggle('is-active', b === btn);
+        });
+        renderMemories();
+      });
+    });
 
     $('btn-qa-send').addEventListener('click', function () { sendQa(); });
     $('qa-input').addEventListener('keydown', function (ev) {
@@ -3047,11 +3073,146 @@
     });
   }
 
+  /* =====================================================================
+   *  기억함 (v2.2 — localStorage 브라우저 저장)
+   * ===================================================================== */
+  var MEM_STORAGE_KEY = 'ai_council_memory_v1';
+  var memFilter = '전체';
+
+  function loadMemories() {
+    try {
+      var raw = localStorage.getItem(MEM_STORAGE_KEY);
+      if (!raw) return [];
+      var arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) { return []; }
+  }
+
+  function saveMemories(list) {
+    try { localStorage.setItem(MEM_STORAGE_KEY, JSON.stringify(list)); } catch (e) { /* 무시 */ }
+  }
+
+  function fmtMemDate(ts) {
+    var d = new Date(ts || Date.now());
+    var pad = function (n) { return String(n).padStart(2, '0'); };
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function addMemoryItem(cat, text) {
+    var clean = String(text || '').trim();
+    if (!clean) return false;
+    var list = loadMemories();
+    list.unshift({
+      id: 'm_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+      cat: cat || '결정',
+      text: clean.slice(0, 2000),
+      createdAt: Date.now()
+    });
+    saveMemories(list);
+    renderMemories();
+    return true;
+  }
+
+  function addMemoryFromForm() {
+    var catEl = $('mem-cat');
+    var inputEl = $('mem-input');
+    if (!inputEl) return;
+    var text = inputEl.value.trim();
+    if (!text) {
+      showToast('기억할 내용을 입력해 주세요.', 'warn');
+      try { inputEl.focus(); } catch (e) { /* 무시 */ }
+      return;
+    }
+    addMemoryItem(catEl ? catEl.value : '결정', text);
+    inputEl.value = '';
+    showToast('기억함에 담았어요.', 'ok');
+  }
+
+  function saveMeetingToMemory() {
+    var run = current;
+    var latest = latestResummary(run);
+    var body = latest && latest.text ? latest.text : (run && run.results && run.results.final && run.results.final.ok ? run.results.final.text : '');
+    if (!body) {
+      showToast('담을 최종 결론이 아직 없어요.', 'warn');
+      return;
+    }
+    var topic = run && run.question ? ('[안건] ' + run.question.trim().slice(0, 120) + '\n\n') : '';
+    var summary = body.trim().slice(0, 1800);
+    addMemoryItem('결정', topic + summary);
+    showToast('회의 결론을 기억함에 담았어요!', 'ok');
+    var card = $('memory-card');
+    if (card) { try { card.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { /* 무시 */ } }
+  }
+
+  function copyAllMemories() {
+    var list = loadMemories();
+    if (!list.length) return;
+    var out = ['# AI 회의실 기억함 (' + list.length + '건)', ''];
+    list.forEach(function (item) {
+      out.push('- [' + (item.cat || '결정') + '] (' + fmtMemDate(item.createdAt) + ') ' + item.text);
+    });
+    copyText(out.join('\n')).then(function (ok) {
+      showToast(ok ? '전체 기억을 복사했어요.' : '복사에 실패했어요.', ok ? 'ok' : 'warn');
+    });
+  }
+
+  function renderMemories() {
+    var listEl = $('mem-list');
+    var countEl = $('mem-count');
+    var copyAllBtn = $('btn-mem-copy-all');
+    if (!listEl) return;
+
+    var all = loadMemories();
+    if (countEl) countEl.textContent = all.length + '개';
+    if (copyAllBtn) copyAllBtn.disabled = all.length === 0;
+
+    var shown = memFilter === '전체' ? all : all.filter(function (item) { return item.cat === memFilter; });
+    listEl.innerHTML = '';
+    if (!shown.length) {
+      var empty = el('div', 'mem-empty', all.length ? '선택한 분류에 저장된 기억이 없어요.' : '아직 저장된 기억이 없어요. 위에서 직접 추가하거나 회의가 끝난 뒤 [결론 기억함에 담기]를 눌러 보세요.');
+      listEl.appendChild(empty);
+      return;
+    }
+
+    shown.forEach(function (item) {
+      var row = el('article', 'mem-item');
+      var head = el('div', 'mem-item-head');
+      var badge = el('span', 'mem-cat-badge', item.cat || '결정');
+      badge.setAttribute('data-cat', item.cat || '결정');
+      head.appendChild(badge);
+      head.appendChild(el('span', 'mem-date', fmtMemDate(item.createdAt)));
+      row.appendChild(head);
+      row.appendChild(el('p', 'mem-text', item.text || ''));
+
+      var actions = el('div', 'mem-item-actions');
+      var copyBtn = el('button', 'btn-mini', '복사');
+      copyBtn.type = 'button';
+      copyBtn.addEventListener('click', function () {
+        copyText('[' + (item.cat || '결정') + '] ' + (item.text || '')).then(function (ok) {
+          showToast(ok ? '기억을 복사했어요.' : '복사에 실패했어요.', ok ? 'ok' : 'warn');
+        });
+      });
+      var delBtn = el('button', 'btn-mini mem-del', '삭제');
+      delBtn.type = 'button';
+      delBtn.addEventListener('click', function () {
+        var next = loadMemories().filter(function (x) { return x.id !== item.id; });
+        saveMemories(next);
+        renderMemories();
+        showToast('기억을 삭제했어요.', 'ok');
+      });
+      actions.appendChild(copyBtn);
+      actions.appendChild(delBtn);
+      row.appendChild(actions);
+      listEl.appendChild(row);
+    });
+  }
+
   function init() {
     initTheme();
     bindEvents();
     passcode = loadPasscode();
     renderRelayTargets();
+    renderMemories();
     renderHealth();
     initAuth().catch(function (e) {
       try { console.error('[ai-council] auth init error:', e && e.message ? e.message : String(e)); } catch (e2) { /* 무시 */ }

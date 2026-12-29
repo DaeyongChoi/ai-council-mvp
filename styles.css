@@ -1034,3 +1034,94 @@ a { color: var(--info); }
   .relay-target-text small { font-size: 10.5px; }
   .relay-title-sub { display: block; margin: 4px 0 0; width: fit-content; }
 }
+
+/* ----- 기억함 (v2.2) ----- */
+.memory-card {
+  margin-top: 18px;
+  padding: 20px;
+}
+.memory-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+}
+.memory-head h2 {
+  font-size: 18px; font-weight: 800; letter-spacing: -.015em;
+  display: flex; align-items: center; gap: 8px;
+}
+.memory-badge {
+  display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 800; color: var(--gold);
+  background: var(--gold-soft); border: 1px solid var(--gold-line);
+}
+.memory-desc {
+  margin-top: 5px; font-size: 13px; color: var(--muted); line-height: 1.55;
+}
+.memory-count {
+  flex: none; padding: 4px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 800; color: var(--ink-2);
+  background: var(--surface-2); border: 1px solid var(--line-strong);
+}
+.memory-form {
+  margin-top: 14px; padding: 13px; border-radius: var(--radius-sm);
+  background: var(--surface-2); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 9px;
+}
+.mem-select {
+  width: fit-content; min-height: 38px; padding: 0 12px; border-radius: 10px;
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink);
+  font-size: 13.5px; font-weight: 700;
+}
+#mem-input {
+  width: 100%; min-height: 68px; padding: 11px 13px; border-radius: 12px;
+  border: 1.5px solid var(--line-strong); background: var(--surface); color: var(--ink);
+  font-size: 14.5px; line-height: 1.55; resize: vertical;
+}
+#mem-input:focus { outline: none; border-color: var(--gold-bright); box-shadow: var(--focus); }
+.mem-form-actions {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.mem-hint { font-size: 12px; color: var(--muted); line-height: 1.45; }
+.mem-toolbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  flex-wrap: wrap; margin-top: 14px;
+}
+.mem-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.mem-filter {
+  min-height: 34px; padding: 0 11px; border-radius: 999px;
+  border: 1px solid var(--line-strong); background: var(--surface-2);
+  color: var(--ink-2); font-size: 12.5px; font-weight: 700;
+}
+.mem-filter.is-active {
+  background: var(--gold-soft); border-color: var(--gold-bright); color: var(--gold);
+}
+.mem-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.mem-empty {
+  padding: 18px 14px; text-align: center; border-radius: 12px;
+  border: 1px dashed var(--line-strong); background: var(--surface-2);
+  font-size: 13px; color: var(--muted); line-height: 1.55;
+}
+.mem-item {
+  padding: 13px 14px; border-radius: 13px;
+  background: var(--surface-2); border: 1px solid var(--line);
+}
+.mem-item-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.mem-cat-badge {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 800; color: var(--info);
+  background: var(--info-soft); border: 1px solid var(--info-line);
+}
+.mem-cat-badge[data-cat="결정"] { color: var(--openai); background: var(--openai-soft); border-color: var(--openai-line); }
+.mem-cat-badge[data-cat="원칙"] { color: var(--gold); background: var(--gold-soft); border-color: var(--gold-line); }
+.mem-cat-badge[data-cat="일정"] { color: var(--gemini); background: var(--gemini-soft); border-color: var(--gemini-line); }
+.mem-cat-badge[data-cat="아이디어"] { color: var(--claude); background: var(--claude-soft); border-color: var(--claude-line); }
+.mem-date { font-size: 11.5px; color: var(--muted); }
+.mem-text {
+  margin-top: 7px; font-size: 14px; line-height: 1.6; color: var(--ink);
+  white-space: pre-wrap; word-break: keep-all; overflow-wrap: anywhere;
+}
+.mem-item-actions {
+  display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 9px;
+}
+.mem-item-actions .btn-mini { min-height: 32px; padding: 0 10px; font-size: 12px; }
+.mem-del { color: var(--danger); border-color: var(--danger-line); background: var(--danger-soft); }

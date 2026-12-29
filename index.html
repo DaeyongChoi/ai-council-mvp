@@ -5,11 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#F4F1EA" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0E141C" media="(prefers-color-scheme: dark)">
-<meta name="description" content="Gemini·Llama·GLM·GPT-OSS 무료 4모델이 각자 답하고, 서로 검토한 뒤, 독립된 사회자 AI가 최종 회의록으로 정리하는 0원 AI 회의실 v2">
+<meta name="description" content="Gemini·Llama·GLM·GPT-OSS 무료 4모델 토론 + Claude·ChatGPT 무료 웹 릴레이 + 결론·원칙 기억함이 들어 있는 0원 AI 회의실 v2.2">
 <meta name="robots" content="noindex">
-<title>AI 회의실 v2 · 4모델 × 사회자 × Q&amp;A</title>
+<title>AI 회의실 v2.2 · 4모델 × 사회자 × Q&amp;A × 기억함</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231B2430'/%3E%3Ccircle cx='25' cy='32' r='13' fill='%234C6EF5'/%3E%3Ccircle cx='39' cy='32' r='13' fill='%2310A37F' fill-opacity='.88'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="styles.css?v=2.2">
 </head>
 <body>
 
@@ -28,7 +28,7 @@
           <circle cx="20" cy="20" r="2.6" fill="#FFE8A3"/>
         </svg>
       </span>
-      <p class="eyebrow">AI 회의실 <span>v2.0</span></p>
+      <p class="eyebrow">AI 회의실 <span>v2.2</span></p>
       <h1 id="auth-title">4개의 무료 AI가 토론하는<br>나만의 회의실</h1>
       <p class="auth-sub">Gemini·Llama·GLM·GPT-OSS 중 원하는 모델을 고르면, 독립된 사회자 AI가 회의를 열고 정리합니다. 끝난 뒤에도 Q&amp;A와 내 의견으로 이어서 대화할 수 있어요.</p>
     </div>
@@ -104,8 +104,8 @@
           </svg>
         </span>
         <div class="brand-text">
-          <h1>AI 회의실 <span class="brand-ver">v2</span></h1>
-          <p>4모델 × 사회자 × Q&amp;A · 0원</p>
+          <h1>AI 회의실 <span class="brand-ver">v2.2</span></h1>
+          <p>4모델 × 사회자 × Q&amp;A × 기억함 · 0원</p>
         </div>
       </div>
       <div class="topbar-actions">
@@ -196,6 +196,48 @@
         <li><span class="how-no">4</span><div><strong>사회자 최종 결론 · Q&amp;A</strong><p>사회자가 회의록을 정리하고, 끝난 뒤에도 추가 질문과 <b>내 의견(사람)</b>을 이어서 나눌 수 있습니다.</p></div></li>
       </ol>
       <p class="how-relay-note">🌐 회의가 끝나면 <b>Claude · ChatGPT</b>는 <b>0원 무료 웹 릴레이(복붙)</b>로 의견을 더할 수 있어요. API 키·자동 호출 없이, 무료 웹 화면에 붙여넣은 질문의 답변을 다시 붙여넣으면 회의록에 정식 발언으로 들어갑니다.</p>
+    </section>
+
+    <!-- 기억함 (결론 · 원칙 · 취향 · 일정 · 아이디어) -->
+    <section class="card memory-card" id="memory-card" aria-labelledby="memory-title">
+      <div class="memory-head">
+        <div>
+          <h2 id="memory-title">기억함 <span class="memory-badge">v2.2</span></h2>
+          <p class="memory-desc">회의 결론과 꼭 지키고 싶은 원칙을 분류별로 모아 두고, 한 번에 복사해 다음 회의 안건이나 외부 AI 프롬프트에 붙여 넣을 수 있어요.</p>
+        </div>
+        <span class="memory-count" id="mem-count">0개</span>
+      </div>
+
+      <div class="memory-form">
+        <label class="sr-only" for="mem-cat">기억 분류</label>
+        <select id="mem-cat" class="mem-select" aria-label="기억 분류">
+          <option value="결정">결정</option>
+          <option value="원칙">원칙</option>
+          <option value="취향">취향</option>
+          <option value="일정">일정</option>
+          <option value="아이디어">아이디어</option>
+        </select>
+        <label class="sr-only" for="mem-input">기억할 내용</label>
+        <textarea id="mem-input" rows="2" maxlength="2000" placeholder="예) 다음 AI 수업은 6070 어르신 눈높이에 맞춰 실습 위주로 짠다." autocomplete="off"></textarea>
+        <div class="mem-form-actions">
+          <span class="mem-hint">이 브라우저에만 저장됩니다 (로그인 불필요 · 기기별)</span>
+          <button type="button" id="btn-mem-add" class="btn-primary btn-compact">기억함에 담기</button>
+        </div>
+      </div>
+
+      <div class="mem-toolbar">
+        <div class="mem-filters" id="mem-filters" role="group" aria-label="기억 분류 필터">
+          <button type="button" class="mem-filter is-active" data-cat="전체">전체</button>
+          <button type="button" class="mem-filter" data-cat="결정">결정</button>
+          <button type="button" class="mem-filter" data-cat="원칙">원칙</button>
+          <button type="button" class="mem-filter" data-cat="취향">취향</button>
+          <button type="button" class="mem-filter" data-cat="일정">일정</button>
+          <button type="button" class="mem-filter" data-cat="아이디어">아이디어</button>
+        </div>
+        <button type="button" id="btn-mem-copy-all" class="btn-secondary btn-compact" disabled>전체 기억 복사</button>
+      </div>
+
+      <div class="mem-list" id="mem-list" aria-live="polite"></div>
     </section>
 
     <!-- 회의 진행 -->
@@ -324,6 +366,7 @@
         <h3>회의록 내보내기</h3>
         <p class="export-note" id="export-note" hidden></p>
         <div class="export-actions">
+          <button type="button" id="btn-mem-from-meeting" class="btn-primary btn-compact" hidden>결론 기억함에 담기</button>
           <button type="button" id="btn-copy-all" class="btn-secondary">전체 복사</button>
           <button type="button" id="btn-download-md" class="btn-secondary">.md 저장</button>
           <button type="button" id="btn-download-txt" class="btn-secondary">.txt 저장</button>
@@ -335,7 +378,7 @@
   </main>
 
   <footer class="site-foot">
-    <p>AI 회의실 v2.0 · 0원 무료 4모델 + 독립 사회자 + 실시간 Q&amp;A · API 키는 Cloudflare Worker에만 보관되며 이 화면에는 전달되지 않습니다.</p>
+    <p>AI 회의실 v2.2 · 0원 무료 4모델 + 독립 사회자 + 웹 릴레이 + 기억함 · API 키는 Cloudflare Worker에만 보관되며 이 화면에는 전달되지 않습니다.</p>
     <p><a href="https://github.com/DaeyongChoi/ai-council-mvp" target="_blank" rel="noopener noreferrer">소스 코드 · README</a></p>
   </footer>
 </div>
@@ -360,7 +403,7 @@
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-<script src="config.js"></script>
-<script src="app.js"></script>
+<script src="config.js?v=2.2"></script>
+<script src="app.js?v=2.2"></script>
 </body>
 </html>
